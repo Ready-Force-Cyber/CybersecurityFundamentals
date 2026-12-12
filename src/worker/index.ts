@@ -9,6 +9,7 @@ import { GlobalDO } from "./global-do";
 import { createToken, verifyToken, passwordMatches } from "./auth";
 import { computeMetrics } from "../lib/metrics";
 import { toPublicQuestion, revealAnswer } from "../lib/quiz";
+import { LIVE_LOCK_MESSAGE } from "../lib/live-lock";
 import type { Question } from "../constants";
 
 export interface Env {
@@ -51,6 +52,23 @@ async function isInstructor(env: Env, authHeader: string | undefined): Promise<b
 
 // Proxy a Durable Object's JSON Response straight back to the client.
 const proxy = (res: Response) => new Response(res.body, res);
+
+/**
+ * A room reply may carry an internal `liveLock` instruction (lock the question
+ * now on screen, or unlock a finished one). Apply it in GlobalDO, where the
+ * solo answer check looks, and strip it before the reply goes to the browser.
+ */
+async function withLiveLock(env: Env, res: Response): Promise<Response> {
+  if (!res.ok) return proxy(res);
+  const body: any = await res.json();
+  const instruction = body?.liveLock;
+  if (instruction) {
+    delete body.liveLock;
+    if (instruction.lock) await callDO(globalStub(env), "live:lock", instruction.lock);
+    if (instruction.unlock) await callDO(globalStub(env), "live:unlock", { id: instruction.unlock });
+  }
+  return Response.json(body, { status: res.status });
+}
 
 const app = new Hono<{ Bindings: Env }>();
 const api = new Hono<{ Bindings: Env }>();
@@ -95,6 +113,9 @@ api.post("/questions/check", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
   const question = (await fullBank(c.env)).find((q) => q.id === body.questionId);
   if (!question) return c.json({ error: "Question not found." }, 404);
+  // A question on screen in a live game: don't hand out its answer.
+  const { locked } = await (await callDO(globalStub(c.env), "live:check", { id: question.id })).json<{ locked: boolean }>();
+  if (locked) return c.json({ error: LIVE_LOCK_MESSAGE, locked: true }, 423);
   return c.json(revealAnswer(question, body.answer));
 });
 
@@ -221,14 +242,14 @@ api.post("/session/:code/spin", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "spin", {}));
+  return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "spin", {}));
 });
 
 api.post("/session/:code/next-turn", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "next-turn", {}));
+  return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "next-turn", {}));
 });
 
 // ---- Close Call ----------------------------------------------------------
@@ -275,7 +296,7 @@ api.delete("/session/:code", async (c) => {
 // serves and times each question, grades the answer and keeps the score.
 api.post("/session/:code/quiz/next", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-next", body));
+  return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-next", body));
 });
 
 api.post("/session/:code/quiz/answer", async (c) => {
@@ -350,6 +371,24 @@ api.post("/metrics/analyze", async (c) => {
     console.error("Gemini error:", e);
     return c.json({ error: "Failed to fetch AI suggestions." }, 500);
   }
+});
+
+// An /api address that doesn't exist is a JSON 404, not the app's HTML.
+api.all("*", (c) => c.json({ error: "Not found." }, 404));
+
+// Security headers on every response the Worker itself produces (the API).
+// Static files get the same set from public/_headers.
+app.use("*", async (c, next) => {
+  await next();
+  // Copy first: responses from the assets binding have read-only headers.
+  c.res = new Response(c.res.body, c.res);
+  const h = c.res.headers;
+  h.set("X-Content-Type-Options", "nosniff");
+  h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  h.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  h.set("X-Frame-Options", "DENY");
+  // JSON never needs to load anything or be framed.
+  if (!h.has("Content-Security-Policy")) h.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
 });
 
 app.route("/api", api);

@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { CheckCircle2, AlertCircle, Users } from "lucide-react";
+import { CheckCircle2, AlertCircle, Home, Users } from "lucide-react";
 import { cn } from "../lib/utils";
 import { winningTeams } from "../lib/gameshow";
 import type { GameShowView } from "../lib/api";
@@ -28,6 +28,10 @@ export interface GameShowPlayerProps {
   /** Set once anyone on the team has answered this question. */
   answered: boolean;
   onAnswer: (option: string) => void;
+  /** The session has ended, including when the instructor ends it early. */
+  finished?: boolean;
+  /** Leave the finished game and go home. */
+  onExit?: () => void;
 }
 
 export function GameShowPlayer({
@@ -38,14 +42,19 @@ export function GameShowPlayer({
   submitting,
   answered,
   onAnswer,
+  finished = false,
+  onExit,
 }: GameShowPlayerProps) {
   const activeTeam = gameshow.teams[gameshow.turnIndex];
   const myTeam = gameshow.teams.find((t) => t.id === myTeamId);
   const myTurn = !!myTeamId && activeTeam?.id === myTeamId;
   const tc = teamClass(myTeam?.color);
   const question = gameshow.question;
-  const canAnswer = myTurn && gameshow.phase === "question" && !!question && !answered;
-  const over = gameshow.phase === "final";
+  // Over when every round has been played, or when the instructor ends the
+  // session early (the phase then never reaches "final").
+  const over = gameshow.phase === "final" || finished;
+  const endedEarly = finished && gameshow.phase !== "final";
+  const canAnswer = !over && myTurn && gameshow.phase === "question" && !!question && !answered;
   const winners = over ? winningTeams(gameshow as never) : [];
   const iWon = winners.some((w) => w.id === myTeamId);
 
@@ -74,7 +83,9 @@ export function GameShowPlayer({
         aria-live="polite"
       >
         {over
-          ? "Game over — final scores are on the board"
+          ? endedEarly
+            ? "Your instructor has ended the game"
+            : "Game over — final scores are on the board"
           : myTurn
             ? "Your team's turn"
             : `${activeTeam?.name ?? "Another team"}'s turn — watch the board`}
@@ -100,6 +111,14 @@ export function GameShowPlayer({
             <p className={cn("text-sm font-bold", iWon ? "text-amber-300" : "text-slate-400")}>
               {iWon ? "That's your team — nice work." : `${myTeam?.name ?? "Your team"} finished on ${myTeam?.score ?? 0}.`}
             </p>
+          )}
+          {onExit && (
+            <button
+              onClick={onExit}
+              className="mt-3 inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-white text-black font-bold hover:bg-slate-200 transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-white/50"
+            >
+              <Home className="w-5 h-5" aria-hidden="true" /> Back to home
+            </button>
           )}
         </div>
       ) : gameshow.phase === "question" && question ? (

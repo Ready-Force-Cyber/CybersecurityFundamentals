@@ -76,7 +76,8 @@ export function SoloGameShow({
   const [setbackLoss, setSetbackLoss] = useState(0);
   /** A Setback also cancels an armed Double; say so rather than drop it silently. */
   const [setbackTookDouble, setSetbackTookDouble] = useState(false);
-  const [checkError, setCheckError] = useState(false);
+  // Why the last check failed: offline, or the question is live in a class.
+  const [checkError, setCheckError] = useState<false | "network" | "locked">(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   /** Right/wrong for each question answered so far, for the progress dots. */
   const [results, setResults] = useState<boolean[]>([]);
@@ -167,11 +168,12 @@ export function SoloGameShow({
       } else {
         audio.playIncorrect();
       }
-    } catch {
-      // Grading happens on the server, so it can fail (e.g. offline). Put the
-      // question back exactly as it was and let the learner try again.
+    } catch (err: any) {
+      // Grading happens on the server, so it can fail (e.g. offline), or the
+      // question may be on screen in a live class game (its answer is hidden
+      // until that round ends). Put the question back and let them try again.
       setPicked(null);
-      setCheckError(true);
+      setCheckError(err?.status === 423 ? "locked" : "network");
       setStage("question");
     }
   };
@@ -510,7 +512,9 @@ export function SoloGameShow({
                   {stage === "checking" && <p className="text-sm text-slate-400">Checking your answer…</p>}
                   {checkError && (
                     <p role="alert" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">
-                      Couldn't check your answer. Check your connection and pick your answer again.
+                      {checkError === "locked"
+                        ? "This question is being played in a live class right now, so its answer is hidden for a few minutes. Try again shortly, or leave this round."
+                        : "Couldn't check your answer. Check your connection and pick your answer again."}
                     </p>
                   )}
                 </div>

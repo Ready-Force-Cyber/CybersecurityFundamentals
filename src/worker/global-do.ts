@@ -7,6 +7,7 @@ import { CYBER_QUESTIONS } from "../server-data/question-bank";
 import { reconcileBank } from "../lib/questions";
 import { addQuestion, updateQuestion, removeQuestion, validateBank } from "../lib/bank-edits";
 import type { Question } from "../constants";
+import { type LiveLocks, addLock, removeLock, isLocked } from "../lib/live-lock";
 
 interface RateEntry {
   count: number;
@@ -91,6 +92,22 @@ export class GlobalDO {
         }
         await storage.put("rate", map);
         return json({ limited });
+      }
+
+      // Questions on screen in a live game, hidden from the solo answer check.
+      case "live:lock": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        await storage.put("liveLocks", addLock(locks, String(body.id), Number(body.until) || 0, Date.now()));
+        return json({ ok: true });
+      }
+      case "live:unlock": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        await storage.put("liveLocks", removeLock(locks, String(body.id)));
+        return json({ ok: true });
+      }
+      case "live:check": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        return json({ locked: isLocked(locks, String(body.id), Date.now()) });
       }
 
       case "rooms:add": {

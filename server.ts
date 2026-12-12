@@ -39,6 +39,15 @@ import {
   closeCallView,
 } from "./src/lib/closecall";
 import { CLOSE_CALL_ITEMS } from "./src/server-data/closecall-items";
+import {
+  type LiveLocks,
+  addLock,
+  removeLock,
+  isLocked,
+  quizLockUntil,
+  LONG_LOCK_MS,
+  LIVE_LOCK_MESSAGE,
+} from "./src/lib/live-lock";
 
 // Local development reads settings (APP_PASSWORD, GEMINI_API_KEY) from .env.
 // Variables already set in the environment win, so hosting is unaffected.
@@ -166,6 +175,8 @@ interface Room {
 }
 
 const rooms = new Map<string, Room>();
+/** Questions on screen in a live game: the solo check won't reveal them. */
+let liveLocks: LiveLocks = {};
 let questionBank: Question[] = CYBER_QUESTIONS.map((q) => ({ ...q }));
 
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
@@ -250,7 +261,36 @@ async function startServer() {
   // login rate limiter see the real client IP rather than the proxy's address.
   app.set("trust proxy", 1);
 
-  app.use(helmet({ contentSecurityPolicy: false }));
+  // Security headers. The Content-Security-Policy matches public/_headers (the
+  // live site). It's off in development, where Vite's hot reload injects
+  // inline scripts and opens its own WebSocket.
+  const production = process.env.NODE_ENV === "production";
+  app.use(
+    helmet({
+      contentSecurityPolicy: production
+        ? {
+            useDefaults: false,
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: ["'self'"],
+              styleSrc: ["'self'", "'unsafe-inline'"],
+              imgSrc: ["'self'", "https:", "data:", "blob:"],
+              fontSrc: ["'self'", "data:"],
+              connectSrc: ["'self'"],
+              workerSrc: ["'self'", "blob:"],
+              mediaSrc: ["'self'", "data:", "blob:"],
+              objectSrc: ["'none'"],
+              baseUri: ["'self'"],
+              formAction: ["'self'"],
+              frameAncestors: ["'none'"],
+              upgradeInsecureRequests: [],
+            },
+          }
+        : false,
+      frameguard: { action: "deny" },
+      referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    }),
+  );
   app.use(express.json({ limit: "500kb" }));
 
   // ---- Auth -------------------------------------------------------------
@@ -286,6 +326,10 @@ async function startServer() {
     const { questionId, answer } = req.body ?? {};
     const question = questionBank.find((q) => q.id === questionId);
     if (!question) return res.status(404).json({ error: "Question not found." });
+    // A question on screen in a live game: don't hand out its answer.
+    if (isLocked(liveLocks, question.id, Date.now())) {
+      return res.status(423).json({ error: LIVE_LOCK_MESSAGE, locked: true });
+    }
     res.json(revealAnswer(question, answer));
   });
 
@@ -444,7 +488,10 @@ async function startServer() {
 
     const segment = spinWheel();
     const question = segment.kind === "points" ? pickGameShowQuestion(room) : null;
-    if (question) room.usedQuestionIds = [...(room.usedQuestionIds ?? []), question.id];
+    if (question) {
+      room.usedQuestionIds = [...(room.usedQuestionIds ?? []), question.id];
+      liveLocks = addLock(liveLocks, question.id, Date.now() + LONG_LOCK_MS, Date.now());
+    }
     room.gameshow = applySpin(room.gameshow, segment, question?.id ?? null);
     res.json(publicRoom(room));
   });
@@ -554,6 +601,8 @@ async function startServer() {
     if (room.mode !== "gameshow" || !room.gameshow) {
       return res.status(409).json({ error: "This session is not in game-show mode." });
     }
+    // The turn is over: its question no longer needs hiding.
+    if (room.gameshow.questionId) liveLocks = removeLock(liveLocks, room.gameshow.questionId);
     room.gameshow = nextTurn(room.gameshow);
     res.json(publicRoom(room));
   });
@@ -629,7 +678,12 @@ async function startServer() {
   app.post("/api/session/:code/quiz/next", (req, res) => {
     const found = quizPlayer(req, res);
     if (!found) return;
-    const result = serveQuizQuestion(found.room, found.player, Date.now());
+    const now = Date.now();
+    const result = serveQuizQuestion(found.room, found.player, now);
+    const served = (result.body as { question?: { id: string } }).question;
+    if (result.status === 200 && served) {
+      liveLocks = addLock(liveLocks, served.id, quizLockUntil(now, found.room.timePerQuestion), now);
+    }
     res.status(result.status).json(result.body);
   });
 

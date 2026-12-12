@@ -261,6 +261,35 @@ describe("Worker: live quiz", () => {
     expect(JSON.stringify(state)).not.toContain("correctAnswer");
   });
 
+  it("hides a live question's answer from the solo check while it's on screen", async () => {
+    const { env, code, auth } = await startedQuiz();
+    const res = await call(env, `/api/session/${code}/quiz/next`, { body: auth });
+    const served: any = await res.json();
+    expect(served).not.toHaveProperty("liveLock"); // internal instruction is stripped
+    const wrong = served.question.options.find(
+      (o: string) => o !== CYBER_QUESTIONS.find((q) => q.id === served.question.id)!.correctAnswer,
+    );
+    const lookup = await call(env, "/api/questions/check", { body: { questionId: served.question.id, answer: wrong } });
+    expect(lookup.status).toBe(423);
+    expect(JSON.stringify(await lookup.json())).not.toContain("correctAnswer");
+
+    // Another question, not on screen, still grades normally for solo practice.
+    const other = CYBER_QUESTIONS.find((q) => q.id !== served.question.id)!;
+    const solo = await call(env, "/api/questions/check", { body: { questionId: other.id, answer: other.correctAnswer } });
+    expect(solo.status).toBe(200);
+  });
+
+  it("sends security headers on API responses, and 404s unknown API paths as JSON", async () => {
+    const env = makeEnv();
+    const res = await call(env, "/api/questions");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("strict-transport-security")).toContain("max-age=");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    const missing = await call(env, "/api/no-such-route");
+    expect(missing.status).toBe(404);
+    expect(((await missing.json()) as any).error).toBeTruthy();
+  });
+
   it("gives a client no way to report its own score", async () => {
     const { env, code, auth } = await startedQuiz();
     const res = await call(env, `/api/session/${code}/score`, { body: { ...auth, score: 100000, history: [] } });

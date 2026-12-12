@@ -8,6 +8,12 @@ compatibility_date = "2024-11-06"
 [assets]
 directory = "./dist"
 binding = "ASSETS"
+# A page address that isn't a file (a mistyped or bookmarked URL) loads the
+# app instead of a bare 404. /api/* always runs the Worker first, so API calls
+# are never answered with the app's HTML. Security headers for these static
+# files come from public/_headers (copied into dist/ by the build).
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
 
 # Durable Objects hold live session state (one RoomDO per room) plus a single
 # GlobalDO for the question bank, login rate limiting, and the room registry.

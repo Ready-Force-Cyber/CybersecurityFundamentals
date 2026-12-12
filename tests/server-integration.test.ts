@@ -433,6 +433,47 @@ describe("session lifecycle", () => {
     await fetch(`${BASE}/api/session/${created.code}`, { method: "DELETE", headers: authHeaders(token) });
   });
 
+  it("hides a live question's answer from the solo check until its turn is over", async () => {
+    const { token } = (await (await login("10.0.0.45")).json()) as { token: string };
+    const post = (path: string, body: unknown, auth = false) =>
+      fetch(`${BASE}${path}`, {
+        method: "POST",
+        headers: auth ? authHeaders(token) : { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const bank: any[] = ((await (await fetch(`${BASE}/api/questions`, { headers: authHeaders(token) })).json()) as any).questions;
+
+    // Live quiz: the served question is locked.
+    const quiz: any = await (await post("/api/session", { questionCount: 3, timePerQuestion: 20 }, true)).json();
+    const p: any = await (await post(`/api/session/${quiz.code}/join`, { name: "Lee" })).json();
+    await post(`/api/session/${quiz.code}/start`, { durationMinutes: 5 }, true);
+    const served: any = await (await post(`/api/session/${quiz.code}/quiz/next`, { playerId: p.playerId, playerToken: p.playerToken })).json();
+    const lookup = await post("/api/questions/check", { questionId: served.question.id, answer: "x" });
+    expect(lookup.status).toBe(423);
+
+    // Game show: a points spin locks its question; the next turn unlocks it.
+    const gs: any = await (await post("/api/session", { mode: "gameshow", teamCount: 2, rounds: 3 }, true)).json();
+    await post(`/api/session/${gs.code}/join`, { name: "Ann" });
+    await post(`/api/session/${gs.code}/start`, { durationMinutes: 120 }, true);
+    let state: any = null;
+    for (let i = 0; i < 12; i++) {
+      state = await (await post(`/api/session/${gs.code}/spin`, {}, true)).json();
+      if (state.gameshow.phase === "question") break;
+      await post(`/api/session/${gs.code}/next-turn`, {}, true);
+    }
+    expect(state.gameshow.phase).toBe("question");
+    const qid = state.gameshow.questionId;
+    expect((await post("/api/questions/check", { questionId: qid, answer: "x" })).status).toBe(423);
+    await post(`/api/session/${gs.code}/next-turn`, {}, true);
+    // Unlocked again unless the same question is also on screen in the quiz above.
+    if (qid !== served.question.id) {
+      const after = await post("/api/questions/check", { questionId: qid, answer: bank.find((q) => q.id === qid).correctAnswer });
+      expect(after.status).toBe(200);
+    }
+
+    for (const c of [quiz.code, gs.code]) await fetch(`${BASE}/api/session/${c}`, { method: "DELETE", headers: authHeaders(token) });
+  }, 20_000);
+
   it("returns 404 for a nonexistent session code", async () => {
     const getRes = await fetch(`${BASE}/api/session/ZZZZZZ`);
     expect(getRes.status).toBe(404);

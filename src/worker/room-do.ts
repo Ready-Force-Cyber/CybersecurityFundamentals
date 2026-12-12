@@ -30,6 +30,7 @@ import {
   closeCallView,
 } from "../lib/closecall";
 import { CLOSE_CALL_ITEMS } from "../server-data/closecall-items";
+import { quizLockUntil, LONG_LOCK_MS } from "../lib/live-lock";
 
 // One Durable Object instance per room code. Holds the live session state that
 // the in-memory Map held in the Node server — but durably and consistently,
@@ -251,12 +252,18 @@ export class RoomDO {
       case "quiz-answer": {
         const p = r.players[body.playerId];
         if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const now = Date.now();
         const result =
           action === "quiz-next"
-            ? serveQuizQuestion(r, p, Date.now())
-            : answerQuizQuestion(r, p, body.answer, Date.now());
+            ? serveQuizQuestion(r, p, now)
+            : answerQuizQuestion(r, p, body.answer, now);
         // Both calls can change the player (clock started, answer recorded).
         if (result.status === 200) await this.save(r);
+        const served = (result.body as { question?: { id: string } }).question;
+        if (action === "quiz-next" && result.status === 200 && served) {
+          // For the Worker only (it strips this): lock the question on screen.
+          return json({ ...result.body, liveLock: { lock: { id: served.id, until: quizLockUntil(now, r.timePerQuestion) } } });
+        }
         return json(result.body, result.status);
       }
 
@@ -276,7 +283,11 @@ export class RoomDO {
         if (question) r.usedQuestionIds = [...(r.usedQuestionIds ?? []), question.id];
         r.gameshow = applySpin(r.gameshow, segment, question?.id ?? null);
         await this.save(r);
-        return json(publicRoom(r));
+        return json(
+          question
+            ? { ...publicRoom(r), liveLock: { lock: { id: question.id, until: Date.now() + LONG_LOCK_MS } } }
+            : publicRoom(r),
+        );
       }
 
       case "answer": {
@@ -365,9 +376,10 @@ export class RoomDO {
         if (r.mode !== "gameshow" || !r.gameshow) {
           return json({ error: "This session is not in game-show mode." }, 409);
         }
+        const finishedQuestion = r.gameshow.questionId;
         r.gameshow = nextTurn(r.gameshow);
         await this.save(r);
-        return json(publicRoom(r));
+        return json(finishedQuestion ? { ...publicRoom(r), liveLock: { unlock: finishedQuestion } } : publicRoom(r));
       }
 
       case "metrics":

@@ -157,6 +157,7 @@ export default function App() {
       return next;
     });
   const [metricsLoading, setMetricsLoading] = useState(false);
+  const [metricsUpdatedAt, setMetricsUpdatedAt] = useState<number | null>(null);
   const [metricsData, setMetricsData] = useState<any>(null);
   const [aiSuggestions, setAiSuggestions] = useState<{title: string, description: string}[] | null>(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
@@ -804,16 +805,24 @@ export default function App() {
     }
   };
 
-  const fetchMetricsAndAI = async () => {
+  /**
+   * Load the reports. The numbers are fetched every time (they change with
+   * every session); the AI suggestions only when asked or not yet loaded,
+   * since that call is slow and rate-limited.
+   */
+  const fetchMetricsAndAI = async (withAI = true) => {
     setMetricsLoading(true);
     try {
       const computedMetrics = await api.getMetrics();
       setMetricsData(computedMetrics);
-      try {
-        const aiData = await api.analyzeMetrics(computedMetrics);
-        if (aiData.suggestions) setAiSuggestions(aiData.suggestions);
-      } catch (e) {
-        console.error("Failed to fetch AI suggestions:", e);
+      setMetricsUpdatedAt(Date.now());
+      if (withAI) {
+        try {
+          const aiData = await api.analyzeMetrics(computedMetrics);
+          if (aiData.suggestions) setAiSuggestions(aiData.suggestions);
+        } catch (e) {
+          console.error("Failed to fetch AI suggestions:", e);
+        }
       }
     } catch (error) {
       console.error("Error fetching metrics:", error);
@@ -822,10 +831,10 @@ export default function App() {
     }
   };
 
+  // Fresh numbers each time the Reports tab is opened (they used to load once
+  // per sign-in, so results from a class just finished never showed).
   useEffect(() => {
-    if (adminTab === 'reports' && !metricsData) {
-       fetchMetricsAndAI();
-    }
+    if (adminTab === "reports") void fetchMetricsAndAI(!aiSuggestions);
   }, [adminTab]);
 
   const handleDeleteRoom = async (code: string) => {
@@ -1607,11 +1616,29 @@ export default function App() {
 
                 {adminTab === "reports" && (
                   <div className="space-y-5">
-                    <div>
-                      <h3 className="text-2xl font-bold text-slate-900 tracking-tight">Reports</h3>
-                      <p className="text-sm text-slate-500 mt-1">
-                        How students are doing across sessions, and how the question bank lines up with the standards.
-                      </p>
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-2xl font-bold text-slate-900 tracking-tight">Reports</h3>
+                        <p className="text-sm text-slate-500 mt-1">
+                          How students are doing across sessions, and how the question bank lines up with the standards.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <p className="text-xs text-slate-500" aria-live="polite">
+                          {metricsLoading
+                            ? "Updating…"
+                            : metricsUpdatedAt
+                              ? `Updated ${new Date(metricsUpdatedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                              : ""}
+                        </p>
+                        <button
+                          onClick={() => void fetchMetricsAndAI(true)}
+                          disabled={metricsLoading}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold rounded-xl text-sm disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+                        >
+                          <RotateCcw className="w-4 h-4" aria-hidden="true" /> Refresh
+                        </button>
+                      </div>
                     </div>
                 <div className="flex flex-col gap-6">
                   {metricsLoading ? (
@@ -2316,6 +2343,8 @@ export default function App() {
                   answeredQuestionId === roomData.gameshow.questionId
                 }
                 onAnswer={handleGameShowAnswer}
+                finished={roomData.status === "finished"}
+                onExit={handleExitGame}
               />
             </motion.div>
           )}
