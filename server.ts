@@ -7,9 +7,10 @@ import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import type { Question } from "./src/constants";
 import { CYBER_QUESTIONS } from "./src/server-data/question-bank";
-import { computeMetrics } from "./src/lib/metrics";
-import { normalizeTimePerQuestion } from "./src/lib/session-settings";
+import { computeMetrics, anonymizeMetrics } from "./src/lib/metrics";
+import { normalizeTimePerQuestion, SESSION_RETENTION_MS } from "./src/lib/session-settings";
 import { normalizeDisplayName } from "./src/lib/display-name";
+import { isAllowedName, NAME_NOT_ALLOWED } from "./src/lib/name-filter";
 import { addQuestion, updateQuestion, removeQuestion, validateBank } from "./src/lib/bank-edits";
 import {
   type QuizProgress,
@@ -19,6 +20,7 @@ import {
   selectQuizQuestions,
   serveQuizQuestion,
   answerQuizQuestion,
+  quizReview,
 } from "./src/lib/quiz";
 import {
   type GameShowState,
@@ -60,11 +62,13 @@ dotenv.config({ quiet: true });
 // any default written here is known to everyone; with APP_PASSWORD unset,
 // instructor sign-in is refused rather than falling back to one.
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
-const TOKEN_SECRET = crypto
-  .createHash("sha256")
-  .update(`rfc-token-secret:${APP_PASSWORD}`)
-  .digest();
+// Tokens are signed with a random secret made when the server starts, never
+// with anything derived from the password: a stolen token must not let anyone
+// test password guesses offline. Restarting the server signs everyone out.
+const TOKEN_SECRET = crypto.randomBytes(32);
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+/** Tokens signed out before they expired: signature → expiry time. */
+const revokedTokens = new Map<string, number>();
 
 function createToken(): string {
   const exp = String(Date.now() + TOKEN_TTL_MS);
@@ -84,7 +88,17 @@ function verifyToken(token: string): boolean {
   } catch {
     return false;
   }
+  if (revokedTokens.has(sig)) return false;
   return Number(exp) > Date.now();
+}
+
+/** Sign a token out for good (until it would have expired anyway). */
+function revokeToken(token: string): void {
+  if (!verifyToken(token)) return;
+  const [exp, sig] = token.split(".");
+  const now = Date.now();
+  for (const [s, e] of revokedTokens) if (e <= now) revokedTokens.delete(s);
+  revokedTokens.set(sig, Number(exp));
 }
 
 function safeCompare(a: string, b: string): boolean {
@@ -179,7 +193,8 @@ const rooms = new Map<string, Room>();
 let liveLocks: LiveLocks = {};
 let questionBank: Question[] = CYBER_QUESTIONS.map((q) => ({ ...q }));
 
-const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+/** Sessions delete themselves this long after creation (shared with the Worker). */
+const ROOM_TTL_MS = SESSION_RETENTION_MS;
 function sweepRooms() {
   const now = Date.now();
   for (const [code, room] of rooms) {
@@ -255,11 +270,16 @@ const ai = new GoogleGenAI({
 
 async function startServer() {
   const app = express();
+  // Delete expired sessions even when nobody creates or lists one.
+  setInterval(sweepRooms, 10 * 60 * 1000).unref();
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Trust one proxy hop (e.g. Cloud Run / a load balancer) so req.ip and the
-  // login rate limiter see the real client IP rather than the proxy's address.
-  app.set("trust proxy", 1);
+  // Behind a proxy (Cloud Run, a load balancer), set TRUST_PROXY=1 so req.ip
+  // and the sign-in rate limiter see the real client address. Without a
+  // proxy it must stay off: otherwise anyone can send a made-up
+  // X-Forwarded-For header and get a fresh set of sign-in attempts each time.
+  const trustProxy = Number(process.env.TRUST_PROXY) || 0;
+  if (trustProxy > 0) app.set("trust proxy", trustProxy);
 
   // Security headers. The Content-Security-Policy matches public/_headers (the
   // live site). It's off in development, where Vite's hot reload injects
@@ -310,6 +330,12 @@ async function startServer() {
       return res.status(401).json({ error: "Incorrect password." });
     }
     res.json({ token: createToken() });
+  });
+
+  /** Sign out: the token stops working on the server, not just in the browser. */
+  app.post("/api/auth/logout", (req, res) => {
+    revokeToken(bearer(req));
+    res.json({ ok: true });
   });
 
   // ---- Question bank ----------------------------------------------------
@@ -430,9 +456,17 @@ async function startServer() {
     if (room.status === "finished") {
       return res.status(409).json({ error: "This session has already ended." });
     }
+    // At most 60 joins a minute from one network address: plenty for a class
+    // sharing a school connection, but it stops a script flooding a session.
+    if (isRateLimited(`join:${req.ip ?? "unknown"}`, 60, 60 * 1000)) {
+      return res.status(429).json({ error: "Lots of people are joining from this network. Wait a minute and try again." });
+    }
     const name = normalizeDisplayName(req.body?.name);
     if (!name) {
       return res.status(400).json({ error: "A name is required." });
+    }
+    if (!isAllowedName(name)) {
+      return res.status(400).json({ error: NAME_NOT_ALLOWED });
     }
     if (room.players.size >= 200) {
       return res.status(409).json({ error: "This session is full." });
@@ -468,6 +502,25 @@ async function startServer() {
     if (room.status !== "waiting") return res.status(409).json({ error: "The session has already started." });
     room.players.delete(player.id);
     res.json({ ok: true });
+  });
+
+  /**
+   * The instructor removes a player (e.g. an offensive name, or someone who
+   * shouldn't be there). Their token stops working at once and their device
+   * is sent back to the home page.
+   */
+  app.post("/api/session/:code/remove", (req, res) => {
+    if (!requireInstructor(req, res)) return;
+    const room = rooms.get(req.params.code.toUpperCase());
+    if (!room) return res.status(404).json({ error: "Session not found." });
+    const playerId = String(req.body?.playerId ?? "");
+    if (!room.players.has(playerId)) return res.status(404).json({ error: "That player isn't in this session." });
+    room.players.delete(playerId);
+    if (room.closecall?.guesses[playerId] !== undefined) {
+      const { [playerId]: _gone, ...guesses } = room.closecall.guesses;
+      room.closecall = { ...room.closecall, guesses };
+    }
+    res.json(publicRoom(room));
   });
 
   // ---- Game show --------------------------------------------------------
@@ -695,6 +748,14 @@ async function startServer() {
     res.status(result.status).json(result.body);
   });
 
+  /** The player's answer review: only once the session is over. */
+  app.post("/api/session/:code/quiz/review", (req, res) => {
+    const found = quizPlayer(req, res);
+    if (!found) return;
+    const result = quizReview(found.room, found.player, Date.now());
+    res.status(result.status).json(result.body);
+  });
+
   // ---- Metrics + AI -----------------------------------------------------
   app.get("/api/metrics", (req, res) => {
     if (!requireInstructor(req, res)) return;
@@ -708,7 +769,10 @@ async function startServer() {
       if (isRateLimited("metrics", 10, 10 * 60 * 1000)) {
         return res.status(429).json({ error: "Too many requests. Try again later." });
       }
-      const { metrics } = req.body;
+      // The server works out the numbers itself (never trusting what the
+      // browser sends) and sends only class totals: no student names or ids.
+      const allPlayers = [...rooms.values()].flatMap((r) => [...r.players.values()]);
+      const metrics = anonymizeMetrics(computeMetrics(allPlayers));
       const response = await ai.models.generateContent({
         model: "gemini-3.5-flash",
         contents: `You are an expert instructional designer and game metric analyst. Based on the following metrics, suggest 3 practical improvements for the assessment or teaching plan.

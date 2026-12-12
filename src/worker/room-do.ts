@@ -1,7 +1,8 @@
 /// <reference types="@cloudflare/workers-types" />
 
-import { normalizeTimePerQuestion } from "../lib/session-settings";
+import { normalizeTimePerQuestion, SESSION_RETENTION_MS } from "../lib/session-settings";
 import { normalizeDisplayName } from "../lib/display-name";
+import { isAllowedName, NAME_NOT_ALLOWED } from "../lib/name-filter";
 import type { Question } from "../constants";
 import {
   type QuizProgress,
@@ -10,6 +11,7 @@ import {
   selectQuizQuestions,
   serveQuizQuestion,
   answerQuizQuestion,
+  quizReview,
 } from "../lib/quiz";
 import {
   type GameShowState,
@@ -132,8 +134,23 @@ function pickGameShowQuestion(r: RoomRec): Question | null {
 export class RoomDO {
   constructor(private state: DurableObjectState) {}
 
+  /**
+   * The room, or null once it has passed its retention period. An expired
+   * room deletes its stored data on the spot (rooms made before alarms
+   * existed have no alarm, so this catches them too).
+   */
   private async room(): Promise<RoomRec | null> {
-    return (await this.state.storage.get<RoomRec>("room")) ?? null;
+    const r = (await this.state.storage.get<RoomRec>("room")) ?? null;
+    if (r && Date.now() > r.createdAt + SESSION_RETENTION_MS) {
+      await this.state.storage.deleteAll();
+      return null;
+    }
+    return r;
+  }
+
+  /** Runs when the retention period ends: delete everything this room holds. */
+  async alarm(): Promise<void> {
+    await this.state.storage.deleteAll();
   }
   private async save(r: RoomRec): Promise<void> {
     await this.state.storage.put("room", r);
@@ -166,6 +183,8 @@ export class RoomDO {
         usedQuestionIds: [],
       };
       await this.save(r);
+      // Delete this session, students' data included, when retention ends.
+      await this.state.storage.setAlarm?.(r.createdAt + SESSION_RETENTION_MS);
       return json({ code: r.code });
     }
 
@@ -180,6 +199,7 @@ export class RoomDO {
         if (r.status === "finished") return json({ error: "This session has already ended." }, 409);
         const name = normalizeDisplayName(body.name);
         if (!name) return json({ error: "A name is required." }, 400);
+        if (!isAllowedName(name)) return json({ error: NAME_NOT_ALLOWED }, 400);
         if (Object.keys(r.players).length >= 200) return json({ error: "This session is full." }, 409);
         const id = crypto.randomUUID();
         const token = crypto.randomUUID().replace(/-/g, "");
@@ -197,6 +217,20 @@ export class RoomDO {
         r.players[id] = { id, token, name, score: 0, history: [], teamId };
         await this.save(r);
         return json({ playerId: id, playerToken: token, teamId, room: publicRoom(r) });
+      }
+
+      // The instructor removes a player (offensive name, someone who
+      // shouldn't be there). Their token stops working at once.
+      case "remove": {
+        const id = String(body.playerId ?? "");
+        if (!r.players[id]) return json({ error: "That player isn't in this session." }, 404);
+        delete r.players[id];
+        if (r.closecall?.guesses[id] !== undefined) {
+          const { [id]: _gone, ...guesses } = r.closecall.guesses;
+          r.closecall = { ...r.closecall, guesses };
+        }
+        await this.save(r);
+        return json(publicRoom(r));
       }
 
       // A student leaves before the start (wrong class): off the roster.
@@ -264,6 +298,14 @@ export class RoomDO {
           // For the Worker only (it strips this): lock the question on screen.
           return json({ ...result.body, liveLock: { lock: { id: served.id, until: quizLockUntil(now, r.timePerQuestion) } } });
         }
+        return json(result.body, result.status);
+      }
+
+      // The player's answer review, once the session is over.
+      case "quiz-review": {
+        const p = r.players[body.playerId];
+        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const result = quizReview(r, p, Date.now());
         return json(result.body, result.status);
       }
 

@@ -54,7 +54,9 @@ beforeAll(async () => {
     [TSX_CLI, "server.ts"],
     {
       cwd: REPO_ROOT,
-      env: { ...process.env, PORT: String(PORT), APP_PASSWORD: TEST_PASSWORD, DISABLE_HMR: "true" },
+      // TRUST_PROXY: these tests vary X-Forwarded-For to act as different
+      // clients, as a real proxy would set it.
+      env: { ...process.env, PORT: String(PORT), APP_PASSWORD: TEST_PASSWORD, DISABLE_HMR: "true", TRUST_PROXY: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -190,6 +192,29 @@ describe("POST /api/auth/login", () => {
     // Even the correct password is blocked once the bucket is exhausted.
     const stillBlocked = await login(ip, TEST_PASSWORD);
     expect(stillBlocked.status).toBe(429);
+  });
+});
+
+describe("signing out", () => {
+  it("revokes the token on the server, so it stops working at once", async () => {
+    const { token } = (await (await login("10.0.0.51")).json()) as { token: string };
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(token) })).status).toBe(200);
+    const out = await fetch(`${BASE}/api/auth/logout`, { method: "POST", headers: authHeaders(token), body: "{}" });
+    expect(out.status).toBe(200);
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(token) })).status).toBe(401);
+    // A fresh sign-in still works.
+    const again = (await (await login("10.0.0.52")).json()) as { token: string };
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(again.token) })).status).toBe(200);
+  });
+
+  it("does not sign tokens with the password", async () => {
+    // The old scheme was HMAC(sha256("rfc-token-secret:" + password)); a token
+    // forged that way must not be accepted.
+    const crypto = await import("node:crypto");
+    const exp = String(Date.now() + 60_000);
+    const key = crypto.createHash("sha256").update(`rfc-token-secret:${TEST_PASSWORD}`).digest();
+    const forged = `${exp}.${crypto.createHmac("sha256", key).update(exp).digest("hex")}`;
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(forged) })).status).toBe(401);
   });
 });
 
@@ -472,6 +497,37 @@ describe("session lifecycle", () => {
     }
 
     for (const c of [quiz.code, gs.code]) await fetch(`${BASE}/api/session/${c}`, { method: "DELETE", headers: authHeaders(token) });
+  }, 20_000);
+
+  it("filters names, throttles joins per address, and lets the instructor remove a player", async () => {
+    const { token } = (await (await login("10.0.0.61")).json()) as { token: string };
+    const created: any = await (
+      await fetch(`${BASE}/api/session`, { method: "POST", headers: authHeaders(token), body: JSON.stringify({ questionCount: 3 }) })
+    ).json();
+    const join = (name: string, ip = "10.9.9.9") =>
+      fetch(`${BASE}/api/session/${created.code}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+        body: JSON.stringify({ name }),
+      });
+    expect((await join("f.u.c.k", "10.9.9.1")).status).toBe(400);
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 61; i++) statuses.push((await join(`Kid ${i}`)).status);
+    expect(statuses.filter((x) => x === 200)).toHaveLength(60);
+    expect(statuses[60]).toBe(429);
+
+    const p: any = await (await join("Remove Me", "10.9.9.2")).json();
+    const post = (path: string, body: unknown, auth = true) =>
+      fetch(`${BASE}/api/session/${created.code}/${path}`, {
+        method: "POST",
+        headers: auth ? authHeaders(token) : { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    expect((await post("remove", { playerId: p.playerId }, false)).status).toBe(401);
+    expect((await post("remove", { playerId: p.playerId })).status).toBe(200);
+    expect((await post("leave", { playerId: p.playerId, playerToken: p.playerToken }, false)).status).toBe(403);
+    await fetch(`${BASE}/api/session/${created.code}`, { method: "DELETE", headers: authHeaders(token) });
   }, 20_000);
 
   it("returns 404 for a nonexistent session code", async () => {

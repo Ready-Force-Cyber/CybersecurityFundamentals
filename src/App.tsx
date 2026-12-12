@@ -31,6 +31,7 @@ import {
   Crown,
   Home,
   VolumeX,
+  X,
 } from "lucide-react";
 import confetti from "canvas-confetti";
 import type { Question, ConceptId } from "./constants";
@@ -56,6 +57,7 @@ import { HomeHero } from "./components/HomeHero";
 import { InstructorSignIn } from "./components/InstructorSignIn";
 import { SiteHeader } from "./components/SiteHeader";
 import { WinnersPodium } from "./components/WinnersPodium";
+import { QuizReview } from "./components/QuizReview";
 import { lobbyMusic } from "./lib/lobby-music";
 import { HostPanel } from "./components/admin/HostPanel";
 import { SessionsPanel } from "./components/admin/SessionsPanel";
@@ -373,6 +375,21 @@ export default function App() {
         if (data.difficulty) {
           setDifficultyFilter(data.difficulty as "all" | "easy" | "medium" | "hard");
         }
+        // The instructor removed this student: their token no longer works,
+        // so send them home and say why.
+        const me = playerInfoRef.current;
+        if (user?.isAnonymous && me && me.code === roomId && !data.players.some((p) => p.id === me.id)) {
+          sessionStorage.removeItem(PLAYER_KEY);
+          playerInfoRef.current = null;
+          setRoomData(null);
+          setPlayers([]);
+          setCountdown(null);
+          setRoomId("");
+          setUser(null);
+          setJoinError("Your instructor removed you from that session.");
+          setGameState("login");
+          return;
+        }
         // Host ended the session before a waiting student started — release them.
         if (data.status === "finished" && gameState === "waiting") {
           setGameState("results");
@@ -547,6 +564,9 @@ export default function App() {
   };
 
   const handleSignOut = () => {
+    // Revoke the token on the server too (best effort: if offline, it still
+    // expires on its own), then forget it here.
+    if (getInstructorToken()) void api.logout().catch(() => {});
     clearInstructorToken();
     sessionStorage.removeItem(PLAYER_KEY);
     playerInfoRef.current = null;
@@ -736,6 +756,20 @@ export default function App() {
     setRoomData(res.room);
   };
 
+  // The instructor removes a player (two clicks: the first asks to confirm).
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const handleRemovePlayer = async (playerId: string) => {
+    if (!roomId) return;
+    setConfirmRemoveId(null);
+    try {
+      const room = await api.removePlayer(roomId, playerId);
+      setRoomData(room);
+      setPlayers(room.players.map((p) => ({ uid: p.id, name: p.name, score: p.score })) as PlayerData[]);
+    } catch (error) {
+      console.error("Couldn't remove player:", error);
+    }
+  };
+
   // Host ends the live session early; this also ends it for every student.
   const endRoomGame = async () => {
     if (!roomId) return;
@@ -818,7 +852,7 @@ export default function App() {
       setMetricsUpdatedAt(Date.now());
       if (withAI) {
         try {
-          const aiData = await api.analyzeMetrics(computedMetrics);
+          const aiData = await api.analyzeMetrics();
           if (aiData.suggestions) setAiSuggestions(aiData.suggestions);
         } catch (e) {
           console.error("Failed to fetch AI suggestions:", e);
@@ -1068,12 +1102,13 @@ export default function App() {
       const res = await api.quizAnswer(roomId, info.id, info.token, answer);
       const correct = res.correct;
       const newScore = res.score;
-      const key: { correctAnswer: string; explanation: string } = res;
 
-      setRevealed((prev) => ({
-        ...prev,
-        [question.id]: { correctAnswer: key.correctAnswer, explanation: key.explanation },
-      }));
+      // The server only says right or wrong during a live quiz; the right
+      // answers and explanations come in the review when the session ends.
+      // A right answer is known already: it's the one they picked.
+      if (correct) {
+        setRevealed((prev) => ({ ...prev, [question.id]: { correctAnswer: answer, explanation: "" } }));
+      }
       setIsCorrect(correct);
       setScore(newScore);
       if (correct) {
@@ -1923,12 +1958,16 @@ export default function App() {
                   </span>
                   Waiting for your instructor to start the session...
                 </p>
-                <button
-                  onClick={handleLeaveWaiting}
-                  className="mt-2 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:text-slate-900 hover:bg-white/70 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
-                >
-                  <LogOut className="w-4 h-4" aria-hidden="true" /> Wrong class? Leave
-                </button>
+                {/* Only before the start: the server keeps a player who has
+                    started (their answers are part of the session). */}
+                {roomData?.status !== "started" && countdown === null && (
+                  <button
+                    onClick={handleLeaveWaiting}
+                    className="mt-2 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:text-slate-900 hover:bg-white/70 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+                  >
+                    <LogOut className="w-4 h-4" aria-hidden="true" /> Wrong class? Leave
+                  </button>
+                )}
               </div>
 
               <div className="flex-1 space-y-4">
@@ -2198,6 +2237,21 @@ export default function App() {
                                   Connected
                                 </p>
                               </div>
+                              {/* Remove: two taps, so a stray click can't do it. */}
+                              <button
+                                onClick={() => (confirmRemoveId === p.uid ? void handleRemovePlayer(p.uid) : setConfirmRemoveId(p.uid))}
+                                onBlur={() => confirmRemoveId === p.uid && setConfirmRemoveId(null)}
+                                aria-label={confirmRemoveId === p.uid ? `Confirm removing ${p.name}` : `Remove ${p.name}`}
+                                title={confirmRemoveId === p.uid ? "Click again to remove" : "Remove this player"}
+                                className={cn(
+                                  "shrink-0 h-9 rounded-lg border text-xs font-bold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/60",
+                                  confirmRemoveId === p.uid
+                                    ? "px-3 bg-rose-600 border-rose-600 text-white"
+                                    : "w-9 bg-white border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-300",
+                                )}
+                              >
+                                {confirmRemoveId === p.uid ? "Remove?" : <X className="w-4 h-4 mx-auto" aria-hidden="true" />}
+                              </button>
                             </motion.div>
                           ))}
                           {players.length === 0 && (
@@ -2239,6 +2293,22 @@ export default function App() {
                               <p className="font-mono font-bold text-xl text-slate-900">
                                 {p.score.toLocaleString()}
                               </p>
+                              {!ended && (
+                                <button
+                                  onClick={() => (confirmRemoveId === p.uid ? void handleRemovePlayer(p.uid) : setConfirmRemoveId(p.uid))}
+                                  onBlur={() => confirmRemoveId === p.uid && setConfirmRemoveId(null)}
+                                  aria-label={confirmRemoveId === p.uid ? `Confirm removing ${p.name}` : `Remove ${p.name}`}
+                                  title={confirmRemoveId === p.uid ? "Click again to remove" : "Remove this player"}
+                                  className={cn(
+                                    "shrink-0 h-9 rounded-lg border text-xs font-bold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/60",
+                                    confirmRemoveId === p.uid
+                                      ? "px-3 bg-rose-600 border-rose-600 text-white"
+                                      : "w-9 bg-white border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-300",
+                                  )}
+                                >
+                                  {confirmRemoveId === p.uid ? "Remove?" : <X className="w-4 h-4 mx-auto" aria-hidden="true" />}
+                                </button>
+                              )}
                             </motion.div>
                           ))}
                           {players.length === 0 && (
@@ -2693,7 +2763,9 @@ export default function App() {
                 {showExplanation
                   ? isCorrect
                     ? `Correct. Your score is now ${score}.`
-                    : `Incorrect. The correct answer is: ${(currentQuestion.correctAnswer ?? "").replace(/[.!?]+$/, "")}. Your score is ${score}.`
+                    : currentQuestion.correctAnswer
+                      ? `Incorrect. The correct answer is: ${currentQuestion.correctAnswer.replace(/[.!?]+$/, "")}. Your score is ${score}.`
+                      : `Incorrect. You'll see the right answer when the session ends. Your score is ${score}.`
                   : ""}
               </div>
 
@@ -2755,7 +2827,8 @@ export default function App() {
                           transition={{ delay: 0.3 }}
                           className="text-sm text-slate-300 leading-relaxed"
                         >
-                          {currentQuestion.explanation}
+                          {currentQuestion.explanation ||
+                            "You'll see the right answer and why when the session ends, in the review on your results screen."}
                         </motion.p>
                         {/* Standards alignment: the student-learning anchor and
                             the workforce anchor Project AIDE asks for. */}
@@ -2831,10 +2904,19 @@ export default function App() {
                   so early finishers see the final podium, not a partial one. */}
               {roomId && roomData && roomData.mode !== "gameshow" && (
                 roomData.status === "finished" || (roomData.endTime > 0 && Date.now() >= roomData.endTime) ? (
-                  <WinnersPodium players={players} youUid={user?.uid} reducedMotion={!!prefersReducedMotion} />
+                  <>
+                    <WinnersPodium players={players} youUid={user?.uid} reducedMotion={!!prefersReducedMotion} />
+                    {playerInfoRef.current && (
+                      <QuizReview
+                        code={roomId}
+                        playerId={playerInfoRef.current.id}
+                        playerToken={playerInfoRef.current.token}
+                      />
+                    )}
+                  </>
                 ) : (
                   <p role="status" className="text-center text-sm font-medium text-slate-500">
-                    Waiting for the rest of the class to finish. The top three will appear here when the session ends.
+                    Waiting for the rest of the class to finish. The top three and the answer review will appear here when the session ends.
                   </p>
                 )
               )}

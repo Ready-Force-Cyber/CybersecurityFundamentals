@@ -147,3 +147,36 @@ export function computeMetrics(players: MetricsPlayer[]): Metrics {
     questionStats,
   };
 }
+
+/** What the AI suggestions see: class totals only, no student names or ids. */
+export interface AnonymousMetrics {
+  totalStudents: number;
+  averageScore: number;
+  totalQuestionsAttempted: number;
+  accuracy: number;
+  skillBreakdown: Record<string, { attempted: number; correct: number }>;
+  /** The most-missed questions, by text and how often they were missed. */
+  mostMissed: { question: string; concept: string; difficulty: string; attempted: number; percentMissed: number }[];
+}
+
+/**
+ * Strip every per-student detail before anything is sent to an outside AI
+ * service. Student nicknames (and their scores) are students' data; the
+ * teaching suggestions only need how the class did as a whole.
+ */
+export function anonymizeMetrics(m: Metrics): AnonymousMetrics {
+  return {
+    totalStudents: m.totalStudents,
+    averageScore: m.averageScore,
+    totalQuestionsAttempted: m.totalQuestionsAttempted,
+    accuracy: m.accuracy,
+    skillBreakdown: m.skillBreakdown,
+    mostMissed: m.questionStats.slice(0, 10).map((q) => ({
+      question: q.question,
+      concept: q.concept,
+      difficulty: q.difficulty,
+      attempted: q.attempted,
+      percentMissed: q.percentMissed,
+    })),
+  };
+}

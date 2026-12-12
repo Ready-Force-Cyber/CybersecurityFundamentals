@@ -6,8 +6,8 @@
 import { Hono } from "hono";
 import { RoomDO } from "./room-do";
 import { GlobalDO } from "./global-do";
-import { createToken, verifyToken, passwordMatches } from "./auth";
-import { computeMetrics } from "../lib/metrics";
+import { passwordMatches } from "./auth";
+import { computeMetrics, anonymizeMetrics } from "../lib/metrics";
 import { toPublicQuestion, revealAnswer } from "../lib/quiz";
 import { LIVE_LOCK_MESSAGE } from "../lib/live-lock";
 import type { Question } from "../constants";
@@ -43,11 +43,26 @@ function callDO(stub: DurableObjectStub, action: string, body?: unknown): Promis
   });
 }
 
+/** SHA-256 of the password: lets GlobalDO tell when the password changes. */
+async function passwordFingerprint(pw: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`rfc-password:${pw}`));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const bearerToken = (authHeader: string | undefined) =>
+  authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
+
+/**
+ * Tokens are signed and checked inside GlobalDO with a random secret that
+ * never leaves it, so a token can't be used to guess the password, and a
+ * signed-out token is refused.
+ */
 async function isInstructor(env: Env, authHeader: string | undefined): Promise<boolean> {
   const secret = password(env);
-  if (!secret) return false;
-  const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  return verifyToken(secret, token);
+  const token = bearerToken(authHeader);
+  if (!secret || !token) return false;
+  const res = await callDO(globalStub(env), "auth:verify", { fingerprint: await passwordFingerprint(secret), token });
+  return ((await res.json()) as { ok: boolean }).ok === true;
 }
 
 // Proxy a Durable Object's JSON Response straight back to the client.
@@ -90,8 +105,31 @@ api.post("/auth/login", async (c) => {
   if (typeof pw !== "string" || !(await passwordMatches(pw, secret))) {
     return c.json({ error: "Incorrect password." }, 401);
   }
-  return c.json({ token: await createToken(secret) });
+  const issued = await callDO(globalStub(c.env), "auth:issue", { fingerprint: await passwordFingerprint(secret) });
+  return c.json({ token: ((await issued.json()) as { token: string }).token });
 });
+
+/** Sign out: the token is refused from now on, not just forgotten by the browser. */
+api.post("/auth/logout", async (c) => {
+  const secret = password(c.env);
+  const token = bearerToken(c.req.header("Authorization"));
+  if (secret && token) {
+    await callDO(globalStub(c.env), "auth:revoke", { fingerprint: await passwordFingerprint(secret), token });
+  }
+  return c.json({ ok: true });
+});
+
+/** Every player in every session on record (for reports). Server-side only. */
+async function allPlayers(env: Env): Promise<any[]> {
+  const { rooms } = await (await callDO(globalStub(env), "rooms:list")).json<{ rooms: { code: string }[] }>();
+  const players: any[] = [];
+  for (const { code } of rooms) {
+    const res = await callDO(roomStub(env, code), "metrics");
+    if (res.ok) players.push(...((await res.json()) as any).players);
+    else if (res.status === 404) await callDO(globalStub(env), "rooms:remove", { code });
+  }
+  return players;
+}
 
 /** The full bank, answers included. Never returned to a student as-is. */
 async function fullBank(env: Env): Promise<Question[]> {
@@ -193,6 +231,9 @@ api.get("/sessions", async (c) => {
     if (res.ok) {
       const r: any = await res.json();
       sessions.push({ code, status: r.status, difficulty: r.difficulty, playerCount: r.players.length, createdAt });
+    } else if (res.status === 404) {
+      // Expired and deleted (retention), so forget it here too.
+      await callDO(globalStub(c.env), "rooms:remove", { code });
     }
   }
   sessions.sort((a, b) => b.createdAt - a.createdAt);
@@ -204,8 +245,26 @@ api.get("/session/:code", async (c) =>
 );
 
 api.post("/session/:code/join", async (c) => {
+  // At most 60 joins a minute from one network address: plenty for a class
+  // sharing a school connection, but it stops a script flooding a session.
+  const ip = c.req.header("cf-connecting-ip") || "unknown";
+  const rl = await (
+    await callDO(globalStub(c.env), "rate", { key: `join:${ip}`, limit: 60, windowMs: 60_000 })
+  ).json<{ limited: boolean }>();
+  if (rl.limited) {
+    return c.json({ error: "Lots of people are joining from this network. Wait a minute and try again." }, 429);
+  }
   const body = await c.req.json().catch(() => ({}) as any);
   return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "join", body));
+});
+
+// The instructor removes a player from a session.
+api.post("/session/:code/remove", async (c) => {
+  if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
+    return c.json({ error: "Instructor sign-in required." }, 401);
+  }
+  const body = await c.req.json().catch(() => ({}) as any);
+  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "remove", { playerId: body.playerId }));
 });
 
 // A student leaves before the session starts; the Durable Object checks their token.
@@ -299,6 +358,11 @@ api.post("/session/:code/quiz/next", async (c) => {
   return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-next", body));
 });
 
+api.post("/session/:code/quiz/review", async (c) => {
+  const body = await c.req.json().catch(() => ({}) as any);
+  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-review", body));
+});
+
 api.post("/session/:code/quiz/answer", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
   return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-answer", body));
@@ -308,17 +372,7 @@ api.get("/metrics", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  const { rooms } = await (await callDO(globalStub(c.env), "rooms:list")).json<{ rooms: { code: string }[] }>();
-  const allPlayers: any[] = [];
-  for (const { code } of rooms) {
-    const res = await callDO(roomStub(c.env, code), "metrics");
-    if (res.ok) {
-      const d: any = await res.json();
-      allPlayers.push(...d.players);
-    }
-  }
-
-  return c.json(computeMetrics(allPlayers));
+  return c.json(computeMetrics(await allPlayers(c.env)));
 });
 
 api.post("/metrics/analyze", async (c) => {
@@ -326,7 +380,14 @@ api.post("/metrics/analyze", async (c) => {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
   if (!c.env.GEMINI_API_KEY) return c.json({ error: "AI suggestions are not configured." }, 503);
-  const { metrics } = await c.req.json().catch(() => ({}) as any);
+  // 10 requests per 10 minutes, as on the Node server: each one costs money.
+  const rl = await (
+    await callDO(globalStub(c.env), "rate", { key: "metrics-ai", limit: 10, windowMs: 10 * 60_000 })
+  ).json<{ limited: boolean }>();
+  if (rl.limited) return c.json({ error: "Too many requests. Try again later." }, 429);
+  // Work the numbers out here (never trusting what the browser sends) and
+  // send only class totals to the AI: no student names or ids.
+  const metrics = anonymizeMetrics(computeMetrics(await allPlayers(c.env)));
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${c.env.GEMINI_API_KEY}`,

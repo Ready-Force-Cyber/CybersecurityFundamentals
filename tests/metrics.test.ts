@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { computeMetrics, type MetricsPlayer } from "../src/lib/metrics";
+import { anonymizeMetrics } from "../src/lib/metrics";
 
 function entry(id: string, correct: boolean, extra: Record<string, unknown> = {}) {
   return {
@@ -192,5 +193,19 @@ describe("computeMetrics — per-question item analysis", () => {
     expect(totalQuestionsAttempted).toBe(2);
     expect(questionStats).toHaveLength(1);
     expect(questionStats[0]).toMatchObject({ question: "Unknown Question", attempted: 2, correct: 1 });
+  });
+});
+
+describe("anonymizeMetrics", () => {
+  it("keeps class totals and drops every student name and id", () => {
+    const m = computeMetrics([
+      { id: "p1", name: "Zelda Quill", score: 300, history: [{ question: { id: "q1", question: "Q?", concept: "integrity", difficulty: "easy" }, correct: false, timeTaken: 3 }] },
+    ]);
+    const a = anonymizeMetrics(m);
+    const text = JSON.stringify(a);
+    expect(text).not.toContain("Zelda");
+    expect(text).not.toContain("p1");
+    expect(a).toMatchObject({ totalStudents: 1, averageScore: 300 });
+    expect(a.mostMissed[0]).toMatchObject({ question: "Q?", percentMissed: 100 });
   });
 });

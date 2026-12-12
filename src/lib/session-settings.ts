@@ -29,3 +29,12 @@ export function normalizeTimePerQuestion(value: unknown, fallback = 20): number 
 export function isUntimedLimit(timePerQuestion: number): boolean {
   return timePerQuestion === UNTIMED;
 }
+
+/**
+ * How long a session (its students' nicknames, scores and answers) is kept
+ * after it is created. Then it deletes itself, on both servers. Project AIDE
+ * teaches data minimisation (FERPA, COPPA), so the app keeps students' data
+ * only as long as a class needs it: long enough for the instructor to review
+ * results and download the CSV the same day.
+ */
+export const SESSION_RETENTION_MS = 24 * 60 * 60 * 1000;
