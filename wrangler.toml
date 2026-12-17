@@ -2,14 +2,13 @@ name = "cybersecurityfundamentals"
 main = "src/worker/index.ts"
 compatibility_date = "2024-11-06"
 
-# Public address: readyforcelabs.com (and www), as Cloudflare Custom Domains.
-# The domain is in this Cloudflare account; Cloudflare creates the DNS records
-# and certificates. Other projects use their own subdomains of it
+# Public address: cybersecurity.readyforcelabs.com, as a Cloudflare Custom
+# Domain. The domain is in this Cloudflare account; Cloudflare creates the DNS
+# record and certificate. Other projects use their own subdomains of it
 # (prompt.readyforcelabs.com, intake.readyforcelabs.com) and aren't affected.
 # The workers.dev address stays on as well.
 routes = [
-  { pattern = "readyforcelabs.com", custom_domain = true },
-  { pattern = "www.readyforcelabs.com", custom_domain = true },
+  { pattern = "cybersecurity.readyforcelabs.com", custom_domain = true },
 ]
 workers_dev = true
 
