@@ -1,0 +1,20 @@
+# Security headers for the pages and files Cloudflare serves straight from
+# dist/ (static assets). API responses from the Worker set the same headers in
+# src/worker/index.ts, and the Node server sets them in server.ts.
+#
+# Content-Security-Policy: the app loads everything from this site. Exceptions:
+#   - style-src 'unsafe-inline': React and the animation library set inline
+#     style attributes (positions, transforms), which CSP counts as inline.
+#   - img-src https: an instructor can add a question image from any https site.
+#   - worker-src blob: canvas-confetti may draw in a worker built from a blob.
+#   - script-src static.cloudflareinsights.com: Cloudflare Web Analytics, which
+#     Cloudflare adds to the page on readyforcelabs.com. It's cookie-free and
+#     reports to this site's own /cdn-cgi/rum, so connect-src 'self' covers it.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests
+  X-Content-Type-Options: nosniff
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Cross-Origin-Opener-Policy: same-origin

@@ -557,19 +557,31 @@ describe("RoomDO live quiz", () => {
     const res: any = await (await answer(keyFor(q.id))).json();
     expect(res.correct).toBe(true);
     expect(res.awarded).toBe(100 + 15 * 5);
-    expect(res.correctAnswer).toBe(keyFor(q.id));
-    expect(res.explanation).toBeTruthy();
+    // No answer key mid-session: a second account could pass it on.
+    expect(res).not.toHaveProperty("correctAnswer");
+    expect(res).not.toHaveProperty("explanation");
     expect(await score()).toBe(175);
   });
 
-  it("gives nothing for a wrong answer but still reveals the right one", async () => {
-    const { next, answer, keyFor, score } = await startedQuiz();
+  it("gives nothing for a wrong answer, and reveals the right one only in the end-of-session review", async () => {
+    const { room, auth, next, answer, keyFor, score } = await startedQuiz();
     const q = (await next()).question;
     const res: any = await (await answer("definitely not the answer")).json();
     expect(res.correct).toBe(false);
     expect(res.awarded).toBe(0);
-    expect(res.correctAnswer).toBe(keyFor(q.id));
+    expect(JSON.stringify(res)).not.toContain(keyFor(q.id));
     expect(await score()).toBe(0);
+
+    // The review stays closed while the session is running...
+    const early = await room.fetch(req("quiz-review", auth));
+    expect(early.status).toBe(409);
+    // ...and opens once it has ended, with the player's answer and the key.
+    await room.fetch(req("end", {}));
+    const review: any = await (await room.fetch(req("quiz-review", auth))).json();
+    const item = review.items.find((i: any) => i.id === q.id);
+    expect(item).toMatchObject({ yourAnswer: "definitely not the answer", correct: false, correctAnswer: keyFor(q.id) });
+    expect(item.explanation).toBeTruthy();
+    expect(review.items).toHaveLength(3);
   });
 
   it("awards base points only when the session is untimed", async () => {
@@ -676,5 +688,125 @@ describe("RoomDO live quiz", () => {
     const state: any = await (await room.fetch(req("state"))).json();
     expect(state.players.map((p: any) => p.name)).toEqual(["Alice", "Bob"]);
     expect(bob.playerId).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Close Call: closest guess without going over.
+// ---------------------------------------------------------------------------
+describe("RoomDO — Close Call mode", () => {
+  async function newGame(rounds = 2) {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "CC1", mode: "closecall", questionCount: rounds, questions: CYBER_QUESTIONS }));
+    return room;
+  }
+  const json = async (res: Response) => (await res.json()) as any;
+
+  it("plays a whole game: guesses stay hidden until the reveal, the closest under scores, and it ends itself", async () => {
+    const room = await newGame(2);
+    const a = await json(await room.fetch(req("join", { name: "A" })));
+    const b = await json(await room.fetch(req("join", { name: "B" })));
+    const guess = (p: any, value: unknown) =>
+      room.fetch(req("closecall-guess", { playerId: p.playerId, playerToken: p.playerToken, guess: value }));
+
+    // No guessing before the start.
+    expect((await guess(a, 1)).status).toBe(409);
+    await room.fetch(req("start", { durationMinutes: 120 }));
+
+    let state = await json(await room.fetch(req("state")));
+    expect(state.mode).toBe("closecall");
+    expect(state.closecall).toMatchObject({ index: 0, total: 2, phase: "guessing", lockedIn: [] });
+    expect(state.closecall.item).not.toHaveProperty("answer");
+
+    // A wrong token is refused; real guesses lock in without showing values.
+    expect((await room.fetch(req("closecall-guess", { playerId: a.playerId, playerToken: "nope", guess: 1 }))).status).toBe(403);
+    expect((await guess(a, 0)).status).toBe(200);
+    expect((await guess(b, 999_999_999)).status).toBe(200);
+    state = await json(await room.fetch(req("state")));
+    expect(state.closecall.lockedIn.sort()).toEqual([a.playerId, b.playerId].sort());
+    expect(state.closecall.result).toBeNull();
+    expect(JSON.stringify(state)).not.toContain("999999999");
+
+    // Reveal: A guessed 0 (never over), B guessed huge (always over).
+    state = await json(await room.fetch(req("closecall-reveal", {})));
+    expect(state.closecall.phase).toBe("revealed");
+    expect(state.closecall.result.answer).toBeGreaterThan(0);
+    expect(state.closecall.result.winners).toEqual([a.playerId]);
+    const scoreOf = (id: string) => state.players.find((p: any) => p.id === id).score;
+    expect(scoreOf(a.playerId)).toBe(1000);
+    expect(scoreOf(b.playerId)).toBe(0);
+    expect((await guess(a, 5)).status).toBe(409);
+
+    // Next round, then the last reveal and next ends the game.
+    state = await json(await room.fetch(req("closecall-next", {})));
+    expect(state.closecall).toMatchObject({ index: 1, phase: "guessing", lockedIn: [] });
+    await room.fetch(req("closecall-reveal", {}));
+    state = await json(await room.fetch(req("closecall-next", {})));
+    expect(state.status).toBe("finished");
+    expect(state.closecall.phase).toBe("final");
+  });
+
+  it("refuses Close Call actions in another mode", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "Q1", mode: "quiz", questions: CYBER_QUESTIONS }));
+    expect((await room.fetch(req("closecall-reveal", {}))).status).toBe(409);
+  });
+});
+
+describe("RoomDO — leaving before the start", () => {
+  it("takes a student off the roster before the start, but not after", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "LV1", mode: "quiz", questions: CYBER_QUESTIONS }));
+    const a: any = await (await room.fetch(req("join", { name: "A" }))).json();
+    const b: any = await (await room.fetch(req("join", { name: "B" }))).json();
+
+    expect((await room.fetch(req("leave", { playerId: a.playerId, playerToken: "wrong" }))).status).toBe(403);
+    expect((await room.fetch(req("leave", { playerId: a.playerId, playerToken: a.playerToken }))).status).toBe(200);
+    let state: any = await (await room.fetch(req("state"))).json();
+    expect(state.players.map((p: any) => p.name)).toEqual(["B"]);
+
+    await room.fetch(req("start", { durationMinutes: 5 }));
+    expect((await room.fetch(req("leave", { playerId: b.playerId, playerToken: b.playerToken }))).status).toBe(409);
+    state = await (await room.fetch(req("state"))).json();
+    expect(state.players.map((p: any) => p.name)).toEqual(["B"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Retention: a session (students' nicknames, scores, answers) deletes itself.
+// ---------------------------------------------------------------------------
+describe("RoomDO — retention", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function stateWithAlarm() {
+    const s = fakeState();
+    const alarms: number[] = [];
+    s.storage.setAlarm = async (t: number) => void alarms.push(t);
+    return { s, alarms };
+  }
+
+  it("sets an alarm for 24 hours after creation, and the alarm deletes everything", async () => {
+    const { s, alarms } = stateWithAlarm();
+    const room = new RoomDO(s);
+    const t0 = Date.now();
+    await room.fetch(req("create", { code: "RT1", questions: CYBER_QUESTIONS }));
+    await room.fetch(req("join", { name: "Ana" }));
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0] - t0).toBeGreaterThanOrEqual(24 * 60 * 60 * 1000 - 1000);
+
+    await room.alarm();
+    expect((await room.fetch(req("state"))).status).toBe(404);
+    expect(await s.storage.get("room")).toBeUndefined();
+  });
+
+  it("deletes an expired room the moment it is touched (rooms made before alarms existed)", async () => {
+    const s = fakeState();
+    const room = new RoomDO(s);
+    await room.fetch(req("create", { code: "RT2", questions: CYBER_QUESTIONS }));
+    await room.fetch(req("join", { name: "Ben" }));
+    const later = Date.now() + 24 * 60 * 60 * 1000 + 1000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    expect((await room.fetch(req("state"))).status).toBe(404);
+    expect(await s.storage.get("room")).toBeUndefined();
   });
 });

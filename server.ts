@@ -7,9 +7,10 @@ import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import type { Question } from "./src/constants";
 import { CYBER_QUESTIONS } from "./src/server-data/question-bank";
-import { computeMetrics } from "./src/lib/metrics";
-import { normalizeTimePerQuestion } from "./src/lib/session-settings";
+import { computeMetrics, anonymizeMetrics } from "./src/lib/metrics";
+import { normalizeTimePerQuestion, SESSION_RETENTION_MS } from "./src/lib/session-settings";
 import { normalizeDisplayName } from "./src/lib/display-name";
+import { isAllowedName, NAME_NOT_ALLOWED } from "./src/lib/name-filter";
 import { addQuestion, updateQuestion, removeQuestion, validateBank } from "./src/lib/bank-edits";
 import {
   type QuizProgress,
@@ -19,6 +20,7 @@ import {
   selectQuizQuestions,
   serveQuizQuestion,
   answerQuizQuestion,
+  quizReview,
 } from "./src/lib/quiz";
 import {
   type GameShowState,
@@ -30,6 +32,24 @@ import {
   nextTurn,
   activeTeam,
 } from "./src/lib/gameshow";
+import {
+  type CloseCallState,
+  createCloseCallState,
+  submitGuess,
+  revealRound,
+  nextRound,
+  closeCallView,
+} from "./src/lib/closecall";
+import { CLOSE_CALL_ITEMS } from "./src/server-data/closecall-items";
+import {
+  type LiveLocks,
+  addLock,
+  removeLock,
+  isLocked,
+  quizLockUntil,
+  LONG_LOCK_MS,
+  LIVE_LOCK_MESSAGE,
+} from "./src/lib/live-lock";
 
 // Local development reads settings (APP_PASSWORD, GEMINI_API_KEY) from .env.
 // Variables already set in the environment win, so hosting is unaffected.
@@ -42,11 +62,13 @@ dotenv.config({ quiet: true });
 // any default written here is known to everyone; with APP_PASSWORD unset,
 // instructor sign-in is refused rather than falling back to one.
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
-const TOKEN_SECRET = crypto
-  .createHash("sha256")
-  .update(`rfc-token-secret:${APP_PASSWORD}`)
-  .digest();
+// Tokens are signed with a random secret made when the server starts, never
+// with anything derived from the password: a stolen token must not let anyone
+// test password guesses offline. Restarting the server signs everyone out.
+const TOKEN_SECRET = crypto.randomBytes(32);
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+/** Tokens signed out before they expired: signature → expiry time. */
+const revokedTokens = new Map<string, number>();
 
 function createToken(): string {
   const exp = String(Date.now() + TOKEN_TTL_MS);
@@ -66,7 +88,17 @@ function verifyToken(token: string): boolean {
   } catch {
     return false;
   }
+  if (revokedTokens.has(sig)) return false;
   return Number(exp) > Date.now();
+}
+
+/** Sign a token out for good (until it would have expired anyway). */
+function revokeToken(token: string): void {
+  if (!verifyToken(token)) return;
+  const [exp, sig] = token.split(".");
+  const now = Date.now();
+  for (const [s, e] of revokedTokens) if (e <= now) revokedTokens.delete(s);
+  revokedTokens.set(sig, Number(exp));
 }
 
 function safeCompare(a: string, b: string): boolean {
@@ -130,8 +162,11 @@ interface Player {
 interface Room {
   code: string;
   status: "waiting" | "started" | "finished";
-  /** "quiz" is the original everyone-answers mode; "gameshow" is team play. */
-  mode: "quiz" | "gameshow";
+  /**
+   * "quiz" is the original everyone-answers mode; "gameshow" is team play on
+   * the wheel; "closecall" is closest-guess-without-going-over.
+   */
+  mode: "quiz" | "gameshow" | "closecall";
   difficulty: string;
   questionCount: number;
   timePerQuestion: number;
@@ -141,6 +176,8 @@ interface Room {
   players: Map<string, Player>;
   /** Present only in game-show mode. */
   gameshow?: GameShowState;
+  /** Present only in Close Call mode. */
+  closecall?: CloseCallState;
   /** Question ids already used this game, so spins don't repeat them. */
   usedQuestionIds?: string[];
   /**
@@ -152,9 +189,12 @@ interface Room {
 }
 
 const rooms = new Map<string, Room>();
+/** Questions on screen in a live game: the solo check won't reveal them. */
+let liveLocks: LiveLocks = {};
 let questionBank: Question[] = CYBER_QUESTIONS.map((q) => ({ ...q }));
 
-const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+/** Sessions delete themselves this long after creation (shared with the Worker). */
+const ROOM_TTL_MS = SESSION_RETENTION_MS;
 function sweepRooms() {
   const now = Date.now();
   for (const [code, room] of rooms) {
@@ -192,6 +232,8 @@ function publicRoom(room: Room) {
     gameshow: room.gameshow
       ? { ...room.gameshow, question: publicQuestion(room.code, room.gameshow.questionId) }
       : undefined,
+    // Close Call: no answer and no guess values until the host reveals.
+    closecall: room.closecall ? closeCallView(room.closecall, CLOSE_CALL_ITEMS) : undefined,
   };
 }
 
@@ -228,13 +270,47 @@ const ai = new GoogleGenAI({
 
 async function startServer() {
   const app = express();
+  // Delete expired sessions even when nobody creates or lists one.
+  setInterval(sweepRooms, 10 * 60 * 1000).unref();
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Trust one proxy hop (e.g. Cloud Run / a load balancer) so req.ip and the
-  // login rate limiter see the real client IP rather than the proxy's address.
-  app.set("trust proxy", 1);
+  // Behind a proxy (Cloud Run, a load balancer), set TRUST_PROXY=1 so req.ip
+  // and the sign-in rate limiter see the real client address. Without a
+  // proxy it must stay off: otherwise anyone can send a made-up
+  // X-Forwarded-For header and get a fresh set of sign-in attempts each time.
+  const trustProxy = Number(process.env.TRUST_PROXY) || 0;
+  if (trustProxy > 0) app.set("trust proxy", trustProxy);
 
-  app.use(helmet({ contentSecurityPolicy: false }));
+  // Security headers. The Content-Security-Policy matches public/_headers (the
+  // live site). It's off in development, where Vite's hot reload injects
+  // inline scripts and opens its own WebSocket.
+  const production = process.env.NODE_ENV === "production";
+  app.use(
+    helmet({
+      contentSecurityPolicy: production
+        ? {
+            useDefaults: false,
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: ["'self'"],
+              styleSrc: ["'self'", "'unsafe-inline'"],
+              imgSrc: ["'self'", "https:", "data:", "blob:"],
+              fontSrc: ["'self'", "data:"],
+              connectSrc: ["'self'"],
+              workerSrc: ["'self'", "blob:"],
+              mediaSrc: ["'self'", "data:", "blob:"],
+              objectSrc: ["'none'"],
+              baseUri: ["'self'"],
+              formAction: ["'self'"],
+              frameAncestors: ["'none'"],
+              upgradeInsecureRequests: [],
+            },
+          }
+        : false,
+      frameguard: { action: "deny" },
+      referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    }),
+  );
   app.use(express.json({ limit: "500kb" }));
 
   // ---- Auth -------------------------------------------------------------
@@ -256,6 +332,12 @@ async function startServer() {
     res.json({ token: createToken() });
   });
 
+  /** Sign out: the token stops working on the server, not just in the browser. */
+  app.post("/api/auth/logout", (req, res) => {
+    revokeToken(bearer(req));
+    res.json({ ok: true });
+  });
+
   // ---- Question bank ----------------------------------------------------
   // Students get the bank without its answer key and with options shuffled.
   // Only a signed-in instructor (who edits the bank) gets the full records.
@@ -270,6 +352,10 @@ async function startServer() {
     const { questionId, answer } = req.body ?? {};
     const question = questionBank.find((q) => q.id === questionId);
     if (!question) return res.status(404).json({ error: "Question not found." });
+    // A question on screen in a live game: don't hand out its answer.
+    if (isLocked(liveLocks, question.id, Date.now())) {
+      return res.status(423).json({ error: LIVE_LOCK_MESSAGE, locked: true });
+    }
     res.json(revealAnswer(question, answer));
   });
 
@@ -324,10 +410,11 @@ async function startServer() {
     const { difficulty, questionCount, timePerQuestion, hostName, mode, teamCount, rounds } = req.body ?? {};
     const code = newCode();
     const gameshowMode = mode === "gameshow";
+    const closeCallMode = mode === "closecall";
     rooms.set(code, {
       code,
       status: "waiting",
-      mode: gameshowMode ? "gameshow" : "quiz",
+      mode: gameshowMode ? "gameshow" : closeCallMode ? "closecall" : "quiz",
       difficulty: ["all", "easy", "medium", "hard"].includes(difficulty) ? difficulty : "all",
       questionCount: Number(questionCount) || 10,
       timePerQuestion: normalizeTimePerQuestion(timePerQuestion),
@@ -336,6 +423,7 @@ async function startServer() {
       createdAt: Date.now(),
       players: new Map(),
       gameshow: gameshowMode ? createGameShowState(Number(teamCount) || 2, Number(rounds) || undefined) : undefined,
+      closecall: closeCallMode ? createCloseCallState(CLOSE_CALL_ITEMS, Number(questionCount)) : undefined,
       usedQuestionIds: [],
     });
     res.json({ code });
@@ -368,9 +456,17 @@ async function startServer() {
     if (room.status === "finished") {
       return res.status(409).json({ error: "This session has already ended." });
     }
+    // At most 60 joins a minute from one network address: plenty for a class
+    // sharing a school connection, but it stops a script flooding a session.
+    if (isRateLimited(`join:${req.ip ?? "unknown"}`, 60, 60 * 1000)) {
+      return res.status(429).json({ error: "Lots of people are joining from this network. Wait a minute and try again." });
+    }
     const name = normalizeDisplayName(req.body?.name);
     if (!name) {
       return res.status(400).json({ error: "A name is required." });
+    }
+    if (!isAllowedName(name)) {
+      return res.status(400).json({ error: NAME_NOT_ALLOWED });
     }
     if (room.players.size >= 200) {
       return res.status(409).json({ error: "This session is full." });
@@ -392,6 +488,41 @@ async function startServer() {
     res.json({ playerId: id, playerToken: token, teamId, room: publicRoom(room) });
   });
 
+  /**
+   * A student leaves before the session starts (they joined the wrong class),
+   * so they drop off the host's roster. Once it has started, their score and
+   * answers stay part of the session's record.
+   */
+  app.post("/api/session/:code/leave", (req, res) => {
+    const room = rooms.get(req.params.code.toUpperCase());
+    if (!room) return res.status(404).json({ error: "Session not found." });
+    const { playerId, playerToken } = req.body ?? {};
+    const player = room.players.get(playerId);
+    if (!player || player.token !== playerToken) return res.status(403).json({ error: "Invalid player." });
+    if (room.status !== "waiting") return res.status(409).json({ error: "The session has already started." });
+    room.players.delete(player.id);
+    res.json({ ok: true });
+  });
+
+  /**
+   * The instructor removes a player (e.g. an offensive name, or someone who
+   * shouldn't be there). Their token stops working at once and their device
+   * is sent back to the home page.
+   */
+  app.post("/api/session/:code/remove", (req, res) => {
+    if (!requireInstructor(req, res)) return;
+    const room = rooms.get(req.params.code.toUpperCase());
+    if (!room) return res.status(404).json({ error: "Session not found." });
+    const playerId = String(req.body?.playerId ?? "");
+    if (!room.players.has(playerId)) return res.status(404).json({ error: "That player isn't in this session." });
+    room.players.delete(playerId);
+    if (room.closecall?.guesses[playerId] !== undefined) {
+      const { [playerId]: _gone, ...guesses } = room.closecall.guesses;
+      room.closecall = { ...room.closecall, guesses };
+    }
+    res.json(publicRoom(room));
+  });
+
   // ---- Game show --------------------------------------------------------
   /** Host spins the wheel; hazards resolve at once, points put a question up. */
   app.post("/api/session/:code/spin", (req, res) => {
@@ -410,7 +541,10 @@ async function startServer() {
 
     const segment = spinWheel();
     const question = segment.kind === "points" ? pickGameShowQuestion(room) : null;
-    if (question) room.usedQuestionIds = [...(room.usedQuestionIds ?? []), question.id];
+    if (question) {
+      room.usedQuestionIds = [...(room.usedQuestionIds ?? []), question.id];
+      liveLocks = addLock(liveLocks, question.id, Date.now() + LONG_LOCK_MS, Date.now());
+    }
     room.gameshow = applySpin(room.gameshow, segment, question?.id ?? null);
     res.json(publicRoom(room));
   });
@@ -446,6 +580,72 @@ async function startServer() {
     res.json({ correct, correctAnswer: question.correctAnswer, room: publicRoom(room) });
   });
 
+  // ---- Close Call -------------------------------------------------------
+  /** A player locks in (or changes) their guess for the current round. */
+  app.post("/api/session/:code/closecall/guess", (req, res) => {
+    const room = rooms.get(req.params.code.toUpperCase());
+    if (!room) return res.status(404).json({ error: "Session not found." });
+    if (room.mode !== "closecall" || !room.closecall) {
+      return res.status(409).json({ error: "This session is not a Close Call game." });
+    }
+    if (room.status !== "started") {
+      return res.status(409).json({ error: "The game isn't running right now." });
+    }
+    const { playerId, playerToken, guess } = req.body ?? {};
+    const player = room.players.get(playerId);
+    if (!player || player.token !== playerToken) {
+      return res.status(403).json({ error: "Invalid player." });
+    }
+    const result = submitGuess(room.closecall, player.id, guess);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    room.closecall = result.state;
+    res.json({ guess: result.guess, room: publicRoom(room) });
+  });
+
+  /** Host closes guessing and reveals the answer; points go to the players. */
+  app.post("/api/session/:code/closecall/reveal", (req, res) => {
+    if (!requireInstructor(req, res)) return;
+    const room = rooms.get(req.params.code.toUpperCase());
+    if (!room) return res.status(404).json({ error: "Session not found." });
+    if (room.mode !== "closecall" || !room.closecall) {
+      return res.status(409).json({ error: "This session is not a Close Call game." });
+    }
+    const item = CLOSE_CALL_ITEMS.find((i) => i.id === room.closecall!.itemIds[room.closecall!.index]);
+    if (!item) return res.status(409).json({ error: "This round's item is no longer available." });
+    const result = revealRound(room.closecall, item);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    room.closecall = result.state;
+    for (const entry of result.result.entries) {
+      const player = room.players.get(entry.playerId);
+      if (!player) continue;
+      player.score += entry.points;
+      player.history.push({
+        question: { id: item.id, question: item.prompt, concept: item.concept, difficulty: "medium" },
+        correct: entry.points > 0,
+        timeTaken: 0,
+      });
+    }
+    res.json(publicRoom(room));
+  });
+
+  /** Host moves to the next item; after the last one the game ends. */
+  app.post("/api/session/:code/closecall/next", (req, res) => {
+    if (!requireInstructor(req, res)) return;
+    const room = rooms.get(req.params.code.toUpperCase());
+    if (!room) return res.status(404).json({ error: "Session not found." });
+    if (room.mode !== "closecall" || !room.closecall) {
+      return res.status(409).json({ error: "This session is not a Close Call game." });
+    }
+    const result = nextRound(room.closecall);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    room.closecall = result.state;
+    if (result.finished) {
+      room.status = "finished";
+      room.endTime = Date.now();
+    }
+    res.json(publicRoom(room));
+  });
+
   /** Host hands play to the next team. */
   app.post("/api/session/:code/next-turn", (req, res) => {
     if (!requireInstructor(req, res)) return;
@@ -454,6 +654,8 @@ async function startServer() {
     if (room.mode !== "gameshow" || !room.gameshow) {
       return res.status(409).json({ error: "This session is not in game-show mode." });
     }
+    // The turn is over: its question no longer needs hiding.
+    if (room.gameshow.questionId) liveLocks = removeLock(liveLocks, room.gameshow.questionId);
     room.gameshow = nextTurn(room.gameshow);
     res.json(publicRoom(room));
   });
@@ -529,7 +731,12 @@ async function startServer() {
   app.post("/api/session/:code/quiz/next", (req, res) => {
     const found = quizPlayer(req, res);
     if (!found) return;
-    const result = serveQuizQuestion(found.room, found.player, Date.now());
+    const now = Date.now();
+    const result = serveQuizQuestion(found.room, found.player, now);
+    const served = (result.body as { question?: { id: string } }).question;
+    if (result.status === 200 && served) {
+      liveLocks = addLock(liveLocks, served.id, quizLockUntil(now, found.room.timePerQuestion), now);
+    }
     res.status(result.status).json(result.body);
   });
 
@@ -538,6 +745,14 @@ async function startServer() {
     const found = quizPlayer(req, res);
     if (!found) return;
     const result = answerQuizQuestion(found.room, found.player, req.body?.answer, Date.now());
+    res.status(result.status).json(result.body);
+  });
+
+  /** The player's answer review: only once the session is over. */
+  app.post("/api/session/:code/quiz/review", (req, res) => {
+    const found = quizPlayer(req, res);
+    if (!found) return;
+    const result = quizReview(found.room, found.player, Date.now());
     res.status(result.status).json(result.body);
   });
 
@@ -554,7 +769,10 @@ async function startServer() {
       if (isRateLimited("metrics", 10, 10 * 60 * 1000)) {
         return res.status(429).json({ error: "Too many requests. Try again later." });
       }
-      const { metrics } = req.body;
+      // The server works out the numbers itself (never trusting what the
+      // browser sends) and sends only class totals: no student names or ids.
+      const allPlayers = [...rooms.values()].flatMap((r) => [...r.players.values()]);
+      const metrics = anonymizeMetrics(computeMetrics(allPlayers));
       const response = await ai.models.generateContent({
         model: "gemini-3.5-flash",
         contents: `You are an expert instructional designer and game metric analyst. Based on the following metrics, suggest 3 practical improvements for the assessment or teaching plan.

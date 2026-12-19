@@ -1,7 +1,8 @@
 /// <reference types="@cloudflare/workers-types" />
 
-import { normalizeTimePerQuestion } from "../lib/session-settings";
+import { normalizeTimePerQuestion, SESSION_RETENTION_MS } from "../lib/session-settings";
 import { normalizeDisplayName } from "../lib/display-name";
+import { isAllowedName, NAME_NOT_ALLOWED } from "../lib/name-filter";
 import type { Question } from "../constants";
 import {
   type QuizProgress,
@@ -10,6 +11,7 @@ import {
   selectQuizQuestions,
   serveQuizQuestion,
   answerQuizQuestion,
+  quizReview,
 } from "../lib/quiz";
 import {
   type GameShowState,
@@ -21,6 +23,16 @@ import {
   nextTurn,
   activeTeam,
 } from "../lib/gameshow";
+import {
+  type CloseCallState,
+  createCloseCallState,
+  submitGuess,
+  revealRound,
+  nextRound,
+  closeCallView,
+} from "../lib/closecall";
+import { CLOSE_CALL_ITEMS } from "../server-data/closecall-items";
+import { quizLockUntil, LONG_LOCK_MS } from "../lib/live-lock";
 
 // One Durable Object instance per room code. Holds the live session state that
 // the in-memory Map held in the Node server — but durably and consistently,
@@ -41,8 +53,11 @@ export interface PlayerRec {
 export interface RoomRec {
   code: string;
   status: "waiting" | "started" | "finished";
-  /** "quiz" is the original everyone-answers mode; "gameshow" is team play. */
-  mode: "quiz" | "gameshow";
+  /**
+   * "quiz" is the original everyone-answers mode; "gameshow" is team play on
+   * the wheel; "closecall" is closest-guess-without-going-over.
+   */
+  mode: "quiz" | "gameshow" | "closecall";
   difficulty: string;
   questionCount: number;
   timePerQuestion: number;
@@ -52,6 +67,8 @@ export interface RoomRec {
   players: Record<string, PlayerRec>;
   /** Present only in game-show mode. */
   gameshow?: GameShowState;
+  /** Present only in Close Call mode. */
+  closecall?: CloseCallState;
   /**
    * Snapshot of the question bank taken when the room is created. The bank
    * itself lives in GlobalDO, but copying it here keeps serving and grading
@@ -83,6 +100,8 @@ function publicRoom(r: RoomRec) {
     gameshow: r.gameshow
       ? { ...r.gameshow, question: publicQuestion(r, r.gameshow.questionId) }
       : undefined,
+    // Close Call: no answer and no guess values until the host reveals.
+    closecall: r.closecall ? closeCallView(r.closecall, CLOSE_CALL_ITEMS) : undefined,
   };
 }
 
@@ -115,8 +134,23 @@ function pickGameShowQuestion(r: RoomRec): Question | null {
 export class RoomDO {
   constructor(private state: DurableObjectState) {}
 
+  /**
+   * The room, or null once it has passed its retention period. An expired
+   * room deletes its stored data on the spot (rooms made before alarms
+   * existed have no alarm, so this catches them too).
+   */
   private async room(): Promise<RoomRec | null> {
-    return (await this.state.storage.get<RoomRec>("room")) ?? null;
+    const r = (await this.state.storage.get<RoomRec>("room")) ?? null;
+    if (r && Date.now() > r.createdAt + SESSION_RETENTION_MS) {
+      await this.state.storage.deleteAll();
+      return null;
+    }
+    return r;
+  }
+
+  /** Runs when the retention period ends: delete everything this room holds. */
+  async alarm(): Promise<void> {
+    await this.state.storage.deleteAll();
   }
   private async save(r: RoomRec): Promise<void> {
     await this.state.storage.put("room", r);
@@ -130,10 +164,11 @@ export class RoomDO {
 
     if (action === "create") {
       const gameshowMode = body.mode === "gameshow";
+      const closeCallMode = body.mode === "closecall";
       const r: RoomRec = {
         code: body.code,
         status: "waiting",
-        mode: gameshowMode ? "gameshow" : "quiz",
+        mode: gameshowMode ? "gameshow" : closeCallMode ? "closecall" : "quiz",
         difficulty: ["all", "easy", "medium", "hard"].includes(body.difficulty) ? body.difficulty : "all",
         questionCount: Number(body.questionCount) || 10,
         timePerQuestion: normalizeTimePerQuestion(body.timePerQuestion),
@@ -142,11 +177,14 @@ export class RoomDO {
         createdAt: Date.now(),
         players: {},
         gameshow: gameshowMode ? createGameShowState(Number(body.teamCount) || 2, Number(body.rounds) || undefined) : undefined,
+        closecall: closeCallMode ? createCloseCallState(CLOSE_CALL_ITEMS, Number(body.questionCount)) : undefined,
         // The worker passes the bank in, since it lives in GlobalDO.
         questions: Array.isArray(body.questions) ? body.questions : undefined,
         usedQuestionIds: [],
       };
       await this.save(r);
+      // Delete this session, students' data included, when retention ends.
+      await this.state.storage.setAlarm?.(r.createdAt + SESSION_RETENTION_MS);
       return json({ code: r.code });
     }
 
@@ -161,6 +199,7 @@ export class RoomDO {
         if (r.status === "finished") return json({ error: "This session has already ended." }, 409);
         const name = normalizeDisplayName(body.name);
         if (!name) return json({ error: "A name is required." }, 400);
+        if (!isAllowedName(name)) return json({ error: NAME_NOT_ALLOWED }, 400);
         if (Object.keys(r.players).length >= 200) return json({ error: "This session is full." }, 409);
         const id = crypto.randomUUID();
         const token = crypto.randomUUID().replace(/-/g, "");
@@ -178,6 +217,30 @@ export class RoomDO {
         r.players[id] = { id, token, name, score: 0, history: [], teamId };
         await this.save(r);
         return json({ playerId: id, playerToken: token, teamId, room: publicRoom(r) });
+      }
+
+      // The instructor removes a player (offensive name, someone who
+      // shouldn't be there). Their token stops working at once.
+      case "remove": {
+        const id = String(body.playerId ?? "");
+        if (!r.players[id]) return json({ error: "That player isn't in this session." }, 404);
+        delete r.players[id];
+        if (r.closecall?.guesses[id] !== undefined) {
+          const { [id]: _gone, ...guesses } = r.closecall.guesses;
+          r.closecall = { ...r.closecall, guesses };
+        }
+        await this.save(r);
+        return json(publicRoom(r));
+      }
+
+      // A student leaves before the start (wrong class): off the roster.
+      case "leave": {
+        const p = r.players[body.playerId];
+        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        if (r.status !== "waiting") return json({ error: "The session has already started." }, 409);
+        delete r.players[p.id];
+        await this.save(r);
+        return json({ ok: true });
       }
 
       case "settings": {
@@ -223,12 +286,26 @@ export class RoomDO {
       case "quiz-answer": {
         const p = r.players[body.playerId];
         if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const now = Date.now();
         const result =
           action === "quiz-next"
-            ? serveQuizQuestion(r, p, Date.now())
-            : answerQuizQuestion(r, p, body.answer, Date.now());
+            ? serveQuizQuestion(r, p, now)
+            : answerQuizQuestion(r, p, body.answer, now);
         // Both calls can change the player (clock started, answer recorded).
         if (result.status === 200) await this.save(r);
+        const served = (result.body as { question?: { id: string } }).question;
+        if (action === "quiz-next" && result.status === 200 && served) {
+          // For the Worker only (it strips this): lock the question on screen.
+          return json({ ...result.body, liveLock: { lock: { id: served.id, until: quizLockUntil(now, r.timePerQuestion) } } });
+        }
+        return json(result.body, result.status);
+      }
+
+      // The player's answer review, once the session is over.
+      case "quiz-review": {
+        const p = r.players[body.playerId];
+        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const result = quizReview(r, p, Date.now());
         return json(result.body, result.status);
       }
 
@@ -248,7 +325,11 @@ export class RoomDO {
         if (question) r.usedQuestionIds = [...(r.usedQuestionIds ?? []), question.id];
         r.gameshow = applySpin(r.gameshow, segment, question?.id ?? null);
         await this.save(r);
-        return json(publicRoom(r));
+        return json(
+          question
+            ? { ...publicRoom(r), liveLock: { lock: { id: question.id, until: Date.now() + LONG_LOCK_MS } } }
+            : publicRoom(r),
+        );
       }
 
       case "answer": {
@@ -280,13 +361,67 @@ export class RoomDO {
         return json({ correct, correctAnswer: question.correctAnswer, room: publicRoom(r) });
       }
 
+      // ---- Close Call --------------------------------------------------
+      case "closecall-guess": {
+        if (r.mode !== "closecall" || !r.closecall) {
+          return json({ error: "This session is not a Close Call game." }, 409);
+        }
+        if (r.status !== "started") return json({ error: "The game isn't running right now." }, 409);
+        const p = r.players[body.playerId];
+        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const result = submitGuess(r.closecall, p.id, body.guess);
+        if (!result.ok) return json({ error: result.error }, result.status);
+        r.closecall = result.state;
+        await this.save(r);
+        return json({ guess: result.guess, room: publicRoom(r) });
+      }
+
+      case "closecall-reveal": {
+        if (r.mode !== "closecall" || !r.closecall) {
+          return json({ error: "This session is not a Close Call game." }, 409);
+        }
+        const item = CLOSE_CALL_ITEMS.find((i) => i.id === r.closecall!.itemIds[r.closecall!.index]);
+        if (!item) return json({ error: "This round's item is no longer available." }, 409);
+        const result = revealRound(r.closecall, item);
+        if (!result.ok) return json({ error: result.error }, result.status);
+        r.closecall = result.state;
+        for (const entry of result.result.entries) {
+          const p = r.players[entry.playerId];
+          if (!p) continue;
+          p.score += entry.points;
+          p.history.push({
+            question: { id: item.id, question: item.prompt, concept: item.concept, difficulty: "medium" },
+            correct: entry.points > 0,
+            timeTaken: 0,
+          });
+        }
+        await this.save(r);
+        return json(publicRoom(r));
+      }
+
+      case "closecall-next": {
+        if (r.mode !== "closecall" || !r.closecall) {
+          return json({ error: "This session is not a Close Call game." }, 409);
+        }
+        const result = nextRound(r.closecall);
+        if (!result.ok) return json({ error: result.error }, result.status);
+        r.closecall = result.state;
+        if (result.finished) {
+          r.status = "finished";
+          r.endTime = Date.now();
+        }
+        await this.save(r);
+        return json(publicRoom(r));
+      }
+
       case "next-turn": {
         if (r.mode !== "gameshow" || !r.gameshow) {
           return json({ error: "This session is not in game-show mode." }, 409);
         }
+        const finishedQuestion = r.gameshow.questionId;
         r.gameshow = nextTurn(r.gameshow);
         await this.save(r);
-        return json(publicRoom(r));
+        return json(finishedQuestion ? { ...publicRoom(r), liveLock: { unlock: finishedQuestion } } : publicRoom(r));
       }
 
       case "metrics":

@@ -153,7 +153,7 @@ export interface QuizPlayer {
 /** The slice of a room record the quiz reads. */
 export interface QuizRoom {
   status: "waiting" | "started" | "finished";
-  mode: "quiz" | "gameshow";
+  mode: "quiz" | "gameshow" | "closecall";
   endTime: number;
   timePerQuestion: number;
   quizQuestions?: Question[];
@@ -230,27 +230,31 @@ export function answerQuizQuestion(
   }
 
   const q = questions[progress.index];
-  const reveal = revealAnswer(q, answer);
   const { points, timedOut, timeTaken } = scoreQuizAnswer(
-    reveal.correct,
+    gradeAnswer(q, answer),
     room.timePerQuestion,
     now - progress.shownAt,
   );
-  const correct = reveal.correct && !timedOut;
+  const correct = gradeAnswer(q, answer) && !timedOut;
 
   player.score += points;
   player.history.push({
     question: { id: q.id, question: q.question, concept: q.concept, difficulty: q.difficulty },
     correct,
     timeTaken,
+    // Kept for the end-of-session review (capped: it's free text from a client).
+    answer: typeof answer === "string" ? answer.slice(0, 500) : "",
   });
   progress.index += 1;
   progress.shownAt = null;
 
+  // Right or wrong and the points, but not the right answer or explanation:
+  // every player gets the same questions, so revealing them now would let a
+  // second account read the answer for the first. They're in the review once
+  // the session is over (quizReview).
   return {
     status: 200,
     body: {
-      ...reveal,
       correct,
       timedOut,
       awarded: points,
@@ -258,4 +262,44 @@ export function answerQuizQuestion(
       done: progress.index >= questions.length,
     },
   };
+}
+
+/** True once nobody in the session can answer any more. */
+export function quizIsOver(room: QuizRoom, now: number): boolean {
+  return room.status === "finished" || (room.endTime > 0 && now > room.endTime + QUIZ_ANSWER_GRACE_MS);
+}
+
+export interface QuizReviewItem {
+  id: string;
+  question: string;
+  concept?: string;
+  yourAnswer: string | null;
+  correct: boolean;
+  correctAnswer: string;
+  explanation: string;
+}
+
+/**
+ * A player's review of the whole quiz: every question in the session, what
+ * they answered, and the right answer with its explanation. Only once the
+ * session is over, so no answer reaches anyone while scores can still change.
+ */
+export function quizReview(room: QuizRoom, player: QuizPlayer, now: number): QuizResult {
+  if (room.mode !== "quiz") return fail(409, "This session is not a quiz.");
+  if (!quizIsOver(room, now)) {
+    return { status: 409, body: { error: "The answers are shown when the session ends.", pending: true } };
+  }
+  const items: QuizReviewItem[] = (room.quizQuestions ?? []).map((q) => {
+    const mine = [...player.history].reverse().find((h: any) => h?.question?.id === q.id) as any;
+    return {
+      id: q.id,
+      question: q.question,
+      concept: q.concept,
+      yourAnswer: mine ? (mine.answer ?? null) : null,
+      correct: !!mine?.correct,
+      correctAnswer: typeof q.correctAnswer === "string" ? q.correctAnswer : "",
+      explanation: typeof q.explanation === "string" ? q.explanation : "",
+    };
+  });
+  return { status: 200, body: { items } };
 }

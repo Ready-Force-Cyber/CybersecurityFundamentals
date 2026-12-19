@@ -7,6 +7,19 @@ import { CYBER_QUESTIONS } from "../server-data/question-bank";
 import { reconcileBank } from "../lib/questions";
 import { addQuestion, updateQuestion, removeQuestion, validateBank } from "../lib/bank-edits";
 import type { Question } from "../constants";
+import { type LiveLocks, addLock, removeLock, isLocked } from "../lib/live-lock";
+import { createToken, verifyToken } from "./auth";
+
+interface SigningKey {
+  /** SHA-256 of the instructor password the key was made for. */
+  fingerprint: string;
+  /** Random 256-bit secret, hex. Never leaves this object. */
+  secret: string;
+}
+
+function randomHex(bytes: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 interface RateEntry {
   count: number;
@@ -35,7 +48,43 @@ export class GlobalDO {
       return questions;
     };
 
+    /**
+     * The token-signing secret: random, kept only here. A new password (a new
+     * fingerprint) gets a new secret, which signs every instructor out.
+     */
+    const signingSecret = async (fingerprint: string): Promise<string> => {
+      const stored = await storage.get<SigningKey>("signingKey");
+      if (stored && stored.fingerprint === fingerprint) return stored.secret;
+      const fresh: SigningKey = { fingerprint, secret: randomHex(32) };
+      await storage.put("signingKey", fresh);
+      await storage.delete("revokedTokens");
+      return fresh.secret;
+    };
+
     switch (action) {
+      // ---- Instructor tokens ------------------------------------------
+      case "auth:issue": {
+        return json({ token: await createToken(await signingSecret(String(body.fingerprint))) });
+      }
+      case "auth:verify": {
+        const token = String(body.token ?? "");
+        const ok = await verifyToken(await signingSecret(String(body.fingerprint)), token);
+        if (!ok) return json({ ok: false });
+        const revoked = (await storage.get<Record<string, number>>("revokedTokens")) ?? {};
+        return json({ ok: !revoked[token.split(".")[1]] });
+      }
+      case "auth:revoke": {
+        const token = String(body.token ?? "");
+        if (!(await verifyToken(await signingSecret(String(body.fingerprint)), token))) return json({ ok: true });
+        const now = Date.now();
+        const revoked = (await storage.get<Record<string, number>>("revokedTokens")) ?? {};
+        for (const [sig, exp] of Object.entries(revoked)) if (exp <= now) delete revoked[sig];
+        const [exp, sig] = token.split(".");
+        revoked[sig] = Number(exp);
+        await storage.put("revokedTokens", revoked);
+        return json({ ok: true });
+      }
+
       case "questions:get": {
         return json({ questions: await loadBank() });
       }
@@ -91,6 +140,22 @@ export class GlobalDO {
         }
         await storage.put("rate", map);
         return json({ limited });
+      }
+
+      // Questions on screen in a live game, hidden from the solo answer check.
+      case "live:lock": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        await storage.put("liveLocks", addLock(locks, String(body.id), Number(body.until) || 0, Date.now()));
+        return json({ ok: true });
+      }
+      case "live:unlock": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        await storage.put("liveLocks", removeLock(locks, String(body.id)));
+        return json({ ok: true });
+      }
+      case "live:check": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        return json({ locked: isLocked(locks, String(body.id), Date.now()) });
       }
 
       case "rooms:add": {

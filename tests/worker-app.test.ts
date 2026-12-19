@@ -62,6 +62,104 @@ async function signIn(env: Env, password = PASSWORD) {
   return call(env, "/api/auth/login", { body: { password } });
 }
 
+describe("Worker: keeping a class session safe", () => {
+  async function newSession() {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    const { code } = (await (await call(env, "/api/session", { body: { questionCount: 3 }, token })).json()) as any;
+    return { env, token, code };
+  }
+  const join = (env: Env, code: string, name: string) => call(env, `/api/session/${code}/join`, { body: { name } });
+
+  it("refuses an offensive name", async () => {
+    const { env, code } = await newSession();
+    const res = await join(env, code, "sh1t head");
+    expect(res.status).toBe(400);
+    expect((await join(env, code, "Harshit")).status).toBe(200);
+  });
+
+  it("limits how fast one network can join", async () => {
+    const { env, code } = await newSession();
+    const statuses: number[] = [];
+    for (let i = 0; i < 62; i++) statuses.push((await join(env, code, `Student ${i}`)).status);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(60);
+    expect(statuses.slice(-1)[0]).toBe(429);
+  });
+
+  it("lets only the instructor remove a player, whose token then stops working", async () => {
+    const { env, token, code } = await newSession();
+    const p: any = await (await join(env, code, "Pat")).json();
+    expect((await call(env, `/api/session/${code}/remove`, { body: { playerId: p.playerId } })).status).toBe(401);
+    const res = await call(env, `/api/session/${code}/remove`, { body: { playerId: p.playerId }, token });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).players).toEqual([]);
+    const leave = await call(env, `/api/session/${code}/leave`, { body: { playerId: p.playerId, playerToken: p.playerToken } });
+    expect(leave.status).toBe(403);
+  });
+});
+
+describe("Worker: AI suggestions", () => {
+  it("sends Gemini class totals only — no student names — and is rate-limited", async () => {
+    const env = makeEnv({ GEMINI_API_KEY: "test-key" });
+    const { token } = (await (await signIn(env)).json()) as any;
+    const { code } = (await (await call(env, "/api/session", { body: { questionCount: 1 }, token })).json()) as any;
+    const me: any = await (await call(env, `/api/session/${code}/join`, { body: { name: "Zelda Quill" } })).json();
+    await call(env, `/api/session/${code}/start`, { body: { durationMinutes: 5 }, token });
+    const auth = { playerId: me.playerId, playerToken: me.playerToken };
+    await call(env, `/api/session/${code}/quiz/next`, { body: auth });
+    await call(env, `/api/session/${code}/quiz/answer`, { body: { ...auth, answer: "x" } });
+
+    const sent: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init?: any) => {
+      sent.push(String(init?.body ?? ""));
+      const text = JSON.stringify({ suggestions: [{ title: "t", description: "d" }] });
+      return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+    }) as any;
+    try {
+      // The browser may send anything; the server must ignore it.
+      const res = await call(env, "/api/metrics/analyze", { body: { metrics: { students: [{ name: "Zelda Quill" }] } }, token });
+      expect(res.status).toBe(200);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).not.toContain("Zelda");
+      expect(sent[0]).toContain("totalStudents");
+
+      const statuses: number[] = [];
+      for (let i = 0; i < 10; i++) statuses.push((await call(env, "/api/metrics/analyze", { body: {}, token })).status);
+      expect(statuses).toContain(429);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
+describe("Worker: instructor tokens", () => {
+  const sessions = (env: Env, token: string) => call(env, "/api/sessions", { token });
+
+  it("revokes a token on sign-out", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    expect((await sessions(env, token)).status).toBe(200);
+    expect((await call(env, "/api/auth/logout", { body: {}, token })).status).toBe(200);
+    expect((await sessions(env, token)).status).toBe(401);
+  });
+
+  it("does not accept a token signed with the password itself", async () => {
+    const env = makeEnv();
+    const forged = await createToken(PASSWORD);
+    expect((await sessions(env, forged)).status).toBe(401);
+  });
+
+  it("signs everyone out when the password changes", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    env.APP_PASSWORD = "a-brand-new-password";
+    expect((await sessions(env, token)).status).toBe(401);
+    const fresh = (await (await signIn(env, "a-brand-new-password")).json()) as any;
+    expect((await sessions(env, fresh.token)).status).toBe(200);
+  });
+});
+
 describe("Worker: instructor sign-in", () => {
   it("signs in with the configured password", async () => {
     const res = await signIn(makeEnv());
@@ -259,6 +357,35 @@ describe("Worker: live quiz", () => {
     const state: any = await (await call(env, `/api/session/${code}`)).json();
     expect(state.players[0]).toMatchObject({ name: "Alice", score: 300 });
     expect(JSON.stringify(state)).not.toContain("correctAnswer");
+  });
+
+  it("hides a live question's answer from the solo check while it's on screen", async () => {
+    const { env, code, auth } = await startedQuiz();
+    const res = await call(env, `/api/session/${code}/quiz/next`, { body: auth });
+    const served: any = await res.json();
+    expect(served).not.toHaveProperty("liveLock"); // internal instruction is stripped
+    const wrong = served.question.options.find(
+      (o: string) => o !== CYBER_QUESTIONS.find((q) => q.id === served.question.id)!.correctAnswer,
+    );
+    const lookup = await call(env, "/api/questions/check", { body: { questionId: served.question.id, answer: wrong } });
+    expect(lookup.status).toBe(423);
+    expect(JSON.stringify(await lookup.json())).not.toContain("correctAnswer");
+
+    // Another question, not on screen, still grades normally for solo practice.
+    const other = CYBER_QUESTIONS.find((q) => q.id !== served.question.id)!;
+    const solo = await call(env, "/api/questions/check", { body: { questionId: other.id, answer: other.correctAnswer } });
+    expect(solo.status).toBe(200);
+  });
+
+  it("sends security headers on API responses, and 404s unknown API paths as JSON", async () => {
+    const env = makeEnv();
+    const res = await call(env, "/api/questions");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("strict-transport-security")).toContain("max-age=");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    const missing = await call(env, "/api/no-such-route");
+    expect(missing.status).toBe(404);
+    expect(((await missing.json()) as any).error).toBeTruthy();
   });
 
   it("gives a client no way to report its own score", async () => {

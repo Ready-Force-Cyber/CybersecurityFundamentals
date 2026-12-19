@@ -4,15 +4,19 @@ import type { LucideIcon } from "lucide-react";
 import {
   Activity,
   ArrowLeft,
+  BookOpen,
+  Briefcase,
   Check,
   ChevronRight,
   FileCheck,
   Flag,
   KeyRound,
+  Lightbulb,
   Lock,
   Map as MapIcon,
   RotateCcw,
   ShieldCheck,
+  Target,
   Trophy,
 } from "lucide-react";
 import { cn } from "../lib/utils";
@@ -20,6 +24,7 @@ import {
   SOLO_DIFFICULTIES,
   type SoloDifficulty,
 } from "../lib/questions";
+import { SKILL_INFO } from "../lib/skill-info";
 
 export const CONCEPTS = [
   { id: "art_of_defending", name: "Art of Defending", icon: "🛡️" },
@@ -315,33 +320,47 @@ export function SoloMap({
   const [selected, setSelected] = useState<string>(
     () => (nextIndex >= 0 ? CONCEPTS[nextIndex].id : CHALLENGE_ID),
   );
+  // Which way the student moved along the path (1 forward, -1 back), so the
+  // skill guide slides in from the side they are heading toward.
+  const [direction, setDirection] = useState(1);
   const spotRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailsRef = useRef<HTMLDivElement>(null);
 
-  // Tapping a spot shows its details. On a phone the details sit below a tall
-  // map, so bring them into view if they are off screen.
-  const pick = (id: string) => {
+  const select = (id: string) => {
+    if (id === selected) return;
+    setDirection(spotIds.indexOf(id) > spotIds.indexOf(selected) ? 1 : -1);
     setSelected(id);
+  };
+
+  // Tapping a spot on the map shows its guide. On a phone the guide sits below
+  // a tall map, so bring it into view; on a wide screen only if it is cut off.
+  const pick = (id: string) => {
+    select(id);
     requestAnimationFrame(() => {
       const el = detailsRef.current;
       if (!el) return;
-      const { bottom } = el.getBoundingClientRect();
-      if (bottom > window.innerHeight) {
-        const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-        el.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" });
+      const { top, bottom } = el.getBoundingClientRect();
+      const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      const behavior = reduce ? "auto" : "smooth";
+      if (layout === TALL) {
+        if (top > window.innerHeight * 0.5) el.scrollIntoView({ block: "start", behavior });
+      } else if (bottom > window.innerHeight) {
+        el.scrollIntoView({ block: "nearest", behavior });
       }
     });
   };
 
-  // Arrow keys walk along the path, like moving a piece on a board.
-  const onMapKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+  // Arrow keys walk along the path, like moving a piece on a board. The same
+  // keys work on the map and on the skill guide's tabs.
+  const onArrowKeys = (refs: { current: (HTMLButtonElement | null)[] }) => (e: KeyboardEvent<HTMLDivElement>) => {
     const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
     if (!step) return;
     e.preventDefault();
     const current = spotIds.indexOf(selected);
     const target = Math.min(spotIds.length - 1, Math.max(0, current + step));
-    setSelected(spotIds[target]);
-    spotRefs.current[target]?.focus();
+    select(spotIds[target]);
+    refs.current[target]?.focus();
   };
 
   // The road between each pair of spots, styled by how far the student got.
@@ -367,6 +386,52 @@ export function SoloMap({
   };
 
   const selectedIndex = CONCEPTS.findIndex((c) => c.id === selected);
+  const selectedSpot = layout.spots[Math.max(0, spotIds.indexOf(selected))];
+
+  // Changing skills: the guide slides the way the student moved, then its
+  // parts rise in one after another. With reduced motion it only fades.
+  const panelVariants = {
+    enter: (dir: number) => ({ opacity: 0, x: reduceMotion ? 0 : dir * 56 }),
+    center: {
+      opacity: 1,
+      x: 0,
+      transition: {
+        duration: 0.28,
+        ease: "easeOut" as const,
+        staggerChildren: reduceMotion ? 0 : 0.045,
+        delayChildren: reduceMotion ? 0 : 0.04,
+      },
+    },
+    exit: (dir: number) => ({ opacity: 0, x: reduceMotion ? 0 : dir * -56, transition: { duration: 0.16 } }),
+  };
+  const itemVariants = {
+    enter: { opacity: 0, y: reduceMotion ? 0 : 14 },
+    center: { opacity: 1, y: 0, transition: { duration: 0.3, ease: "easeOut" as const } },
+  };
+  const iconVariants = {
+    enter: reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.4, rotate: -30 },
+    center: {
+      opacity: 1,
+      scale: 1,
+      rotate: 0,
+      transition: reduceMotion ? { duration: 0.2 } : { type: "spring" as const, stiffness: 320, damping: 15 },
+    },
+  };
+  const glide = reduceMotion ? { duration: 0 } : { type: "spring" as const, stiffness: 190, damping: 22 };
+
+  const STATUS_WORDS: Record<SpotStatus, string> = {
+    complete: "Complete",
+    next: "Up next",
+    open: "Open",
+    empty: "No questions",
+    locked: "Locked",
+  };
+  const announcement =
+    selected === CHALLENGE_ID
+      ? "All Topics Challenge selected."
+      : selectedIndex >= 0
+        ? `${CONCEPTS[selectedIndex].name} selected. Skill ${selectedIndex + 1} of ${CONCEPTS.length}, ${STATUS_WORDS[statusOf(selectedIndex)].toLowerCase()}.`
+        : "";
 
   return (
     <div className="flex-1 w-full max-w-4xl mx-auto flex flex-col gap-8 py-4 md:py-6">
@@ -468,7 +533,9 @@ export function SoloMap({
               Skills map
             </h2>
             <p className="text-sm text-slate-500">
-              Pick a spot on the map to see what's there. Arrow keys move along the path.
+              Pick a spot on the map to see what's there.
+              {/* Only for keyboards: a phone or tablet has no arrow keys. */}
+              <span className="[@media(pointer:coarse)]:hidden"> Arrow keys move along the path.</span>
             </p>
           </div>
           <ul className="flex flex-wrap gap-3 text-xs font-semibold text-slate-600" aria-label="Map key">
@@ -481,7 +548,7 @@ export function SoloMap({
         <div
           className={cn("relative w-full rounded-2xl overflow-hidden border transition-colors duration-500", theme.mapBorder)}
           style={{ aspectRatio: `${layout.width} / ${layout.height}`, backgroundColor: theme.sky, transition: "background-color 0.45s ease" }}
-          onKeyDown={onMapKeyDown}
+          onKeyDown={onArrowKeys(spotRefs)}
         >
           {/* Everything on the map zooms together when the difficulty changes */}
           <div ref={mapScope} className="absolute inset-0">
@@ -540,6 +607,31 @@ export function SoloMap({
             ))}
           </svg>
 
+          {/* The selection halo glides from skill to skill, then ripples where it lands */}
+          <motion.div
+            className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none"
+            initial={false}
+            animate={pct(selectedSpot)}
+            transition={glide}
+            aria-hidden="true"
+          >
+            <motion.span
+              initial={false}
+              animate={{ borderRadius: selected === CHALLENGE_ID ? 24 : 48 }}
+              transition={glide}
+              className="block w-20 h-20 sm:w-[5.75rem] sm:h-[5.75rem] bg-amber-300/30 border-4 border-amber-300 shadow-[0_0_0_10px_rgba(252,211,77,0.2)]"
+            />
+            {!reduceMotion && (
+              <motion.span
+                key={selected}
+                initial={{ scale: 0.9, opacity: 0.7 }}
+                animate={{ scale: 2, opacity: 0 }}
+                transition={{ duration: 0.7, delay: 0.22, ease: "easeOut" }}
+                className="absolute inset-0 rounded-full border-4 border-amber-300"
+              />
+            )}
+          </motion.div>
+
           {/* Start flag */}
           <div
             className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-1 pointer-events-none"
@@ -582,14 +674,14 @@ export function SoloMap({
                 <motion.span
                   whileHover={{ scale: 1.08, y: -2 }}
                   whileTap={{ scale: 0.95 }}
-                  animate={{ scale: isSelected ? 1.12 : 1 }}
+                  animate={{ scale: isSelected ? (reduceMotion ? 1.12 : [1, 1.26, 1.12]) : 1 }}
+                  transition={{ duration: 0.45, ease: "easeOut" }}
                   className={cn(
                     "relative w-14 h-14 sm:w-16 sm:h-16 rounded-full border-4 flex items-center justify-center shadow-lg transition-colors",
                     status === "complete" && "bg-emerald-500 border-white text-white",
                     (status === "next" || status === "open") && cn(theme.node, "border-white text-white"),
                     status === "empty" && "bg-slate-300 border-white text-white",
                     status === "locked" && "bg-slate-100 border-slate-200 text-slate-400",
-                    isSelected && "ring-4 ring-amber-300",
                   )}
                 >
                   <Icon className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true" />
@@ -649,11 +741,11 @@ export function SoloMap({
             <motion.span
               whileHover={{ scale: 1.08, rotate: -3 }}
               whileTap={{ scale: 0.95 }}
-              animate={{ scale: selected === CHALLENGE_ID ? 1.12 : 1 }}
+              animate={{ scale: selected === CHALLENGE_ID ? (reduceMotion ? 1.12 : [1, 1.26, 1.12]) : 1 }}
+              transition={{ duration: 0.45, ease: "easeOut" }}
               className={cn(
                 "relative w-16 h-16 sm:w-[4.5rem] sm:h-[4.5rem] rounded-2xl border-4 border-white flex items-center justify-center shadow-xl",
                 allTopicsCount > 0 ? "bg-slate-900 text-amber-300" : "bg-slate-300 text-white",
-                selected === CHALLENGE_ID && "ring-4 ring-amber-300",
               )}
             >
               <Trophy className="w-8 h-8" aria-hidden="true" />
@@ -693,133 +785,308 @@ export function SoloMap({
           </AnimatePresence>
         </div>
 
-        {/* Details for the chosen spot */}
-        <div ref={detailsRef} aria-live="polite">
-          <AnimatePresence mode="wait" initial={false}>
-            {selected === CHALLENGE_ID ? (
-              <motion.div
-                key={CHALLENGE_ID}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.18 }}
-                className="flex flex-col sm:flex-row sm:items-center gap-5 p-5 sm:p-6 rounded-2xl bg-slate-900 text-white"
-              >
-                <div className="w-12 h-12 rounded-xl bg-white/10 border border-white/10 text-amber-300 flex items-center justify-center shrink-0">
-                  <Trophy className="w-6 h-6" aria-hidden="true" />
-                </div>
-                <div className="flex-1 space-y-1">
-                  <p className="text-xs font-bold uppercase tracking-widest text-blue-300">Mixed practice · open any time</p>
-                  <h3 className="text-xl font-bold tracking-tight">All Topics Challenge</h3>
-                  <p className="text-sm text-slate-400 leading-relaxed">
-                    {allTopicsCount > 0
-                      ? `Test yourself across all five skills: ${allTopicsCount} questions at ${levelLabel}.`
-                      : `No ${levelLabel} questions yet. Try another difficulty.`}
-                  </p>
-                </div>
-                <motion.button
-                  whileHover={allTopicsCount > 0 ? { scale: 1.02 } : {}}
-                  whileTap={allTopicsCount > 0 ? { scale: 0.98 } : {}}
-                  onClick={() => allTopicsCount > 0 && onSelectAllTopics()}
-                  disabled={allTopicsCount === 0}
-                  className={cn(
-                    "shrink-0 px-6 py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2 transition-colors",
-                    "focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
-                    allTopicsCount > 0 ? "bg-white text-slate-900 hover:bg-blue-50" : "bg-white/10 text-slate-500 cursor-not-allowed",
-                  )}
+        {/* Skill guide: jump between skills, read what each is about, start its mission */}
+        <div ref={detailsRef} className="space-y-3 scroll-mt-4">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-1 px-1 pt-1">
+            <h2 id="guide-heading" className="text-xl font-bold text-slate-900 tracking-tight">
+              Skill guide
+            </h2>
+            <p className="text-sm text-slate-500">What each skill is about, and where it's used.</p>
+          </div>
+
+          {/* One tab per spot on the map. The white pill slides to the chosen one. */}
+          <div
+            role="group"
+            aria-labelledby="guide-heading"
+            onKeyDown={onArrowKeys(tabRefs)}
+            className="grid grid-cols-6 gap-1 p-1.5 rounded-2xl bg-slate-100 border border-slate-200"
+          >
+            {spotIds.map((id, i) => {
+              const isChallenge = id === CHALLENGE_ID;
+              const status = isChallenge ? null : statusOf(i);
+              const TabIcon = isChallenge ? Trophy : (CONCEPT_ICON_COMPONENTS[id] ?? ShieldCheck);
+              const name = isChallenge ? "All Topics" : CONCEPTS[i].name;
+              const isSelected = selected === id;
+              return (
+                <button
+                  key={id}
+                  ref={(el) => { tabRefs.current[i] = el; }}
+                  onClick={() => select(id)}
+                  aria-pressed={isSelected}
+                  aria-label={
+                    isChallenge
+                      ? "Guide: All Topics Challenge"
+                      : `Guide: skill ${i + 1}, ${name}, ${STATUS_WORDS[status ?? "open"].toLowerCase()}`
+                  }
+                  className="relative min-h-12 rounded-xl px-1 py-2 group focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60"
                 >
-                  Start Challenge <ChevronRight className="w-5 h-5" aria-hidden="true" />
-                </motion.button>
-              </motion.div>
-            ) : selectedIndex >= 0 ? (
-              (() => {
-                const concept = CONCEPTS[selectedIndex];
-                const status = statusOf(selectedIndex);
-                const Icon = CONCEPT_ICON_COMPONENTS[concept.id] ?? ShieldCheck;
-                const count = conceptCounts[concept.id] ?? 0;
-                const canStart = status !== "locked" && status !== "empty";
-                const previous = CONCEPTS[selectedIndex - 1];
-                return (
-                  <motion.div
-                    key={concept.id}
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -8 }}
-                    transition={{ duration: 0.18 }}
+                  {isSelected && (
+                    <motion.span
+                      layoutId="skill-tab-pill"
+                      transition={glide}
+                      className="absolute inset-0 rounded-xl bg-white border border-slate-200 shadow-sm"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span
                     className={cn(
-                      "flex flex-col sm:flex-row sm:items-center gap-5 p-5 sm:p-6 rounded-2xl border",
-                      status === "complete" ? "bg-emerald-50 border-emerald-200" : status === "locked" ? "bg-slate-50 border-slate-200" : theme.panel,
+                      "relative flex flex-col items-center gap-1 transition-colors",
+                      isSelected ? "text-slate-900" : "text-slate-500 group-hover:text-slate-800",
                     )}
+                    aria-hidden="true"
                   >
-                    <div
-                      className={cn(
-                        "w-12 h-12 rounded-xl border flex items-center justify-center shrink-0",
-                        status === "complete"
-                          ? "bg-white border-emerald-200 text-emerald-600"
-                          : status === "locked"
-                            ? "bg-white border-slate-200 text-slate-400"
-                            : cn("bg-white", theme.panelIcon),
-                      )}
-                    >
-                      <Icon className="w-6 h-6" aria-hidden="true" />
-                    </div>
-                    <div className="flex-1 space-y-1">
-                      <p className="text-xs font-bold uppercase tracking-widest text-slate-500">
-                        Skill {String(selectedIndex + 1).padStart(2, "0")}
-                        {" · "}
-                        <span
-                          className={cn(
-                            status === "complete" && "text-emerald-700",
-                            (status === "next" || status === "open") && theme.accent,
-                          )}
-                        >
-                          {status === "complete" ? "Complete" : status === "next" ? "Up next" : status === "open" ? "Open" : status === "empty" ? "No questions" : "Locked"}
+                    <span className="relative">
+                      <TabIcon
+                        className={cn(
+                          "w-5 h-5 transition-colors duration-300",
+                          isSelected &&
+                            (isChallenge ? "text-amber-600" : status === "complete" ? "text-emerald-600" : status === "locked" ? "text-slate-500" : theme.accent),
+                        )}
+                      />
+                      {status === "complete" && (
+                        <span className="absolute -top-1.5 -right-2.5 w-3.5 h-3.5 rounded-full bg-emerald-600 text-white flex items-center justify-center">
+                          <Check className="w-2.5 h-2.5" strokeWidth={3.5} />
                         </span>
+                      )}
+                      {status === "locked" && (
+                        <span className="absolute -top-1.5 -right-2.5 w-3.5 h-3.5 rounded-full bg-slate-400 text-white flex items-center justify-center">
+                          <Lock className="w-2 h-2" strokeWidth={3} />
+                        </span>
+                      )}
+                    </span>
+                    <span className="hidden md:block text-xs font-bold leading-tight text-center">{name}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Screen readers hear the change in one short line, not the whole guide */}
+          <p className="sr-only" aria-live="polite">{announcement}</p>
+
+          <div className="overflow-hidden rounded-2xl">
+            <AnimatePresence mode="wait" initial={false} custom={direction}>
+              {selected === CHALLENGE_ID ? (
+                <motion.div
+                  key={CHALLENGE_ID}
+                  custom={direction}
+                  variants={panelVariants}
+                  initial="enter"
+                  animate="center"
+                  exit="exit"
+                  className="p-5 sm:p-6 rounded-2xl bg-slate-900 text-white space-y-5"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                    <motion.div
+                      variants={iconVariants}
+                      className="w-14 h-14 rounded-2xl bg-white/10 border border-white/10 text-amber-300 flex items-center justify-center shrink-0"
+                    >
+                      <Trophy className="w-7 h-7" aria-hidden="true" />
+                    </motion.div>
+                    <motion.div variants={itemVariants} className="flex-1 space-y-1">
+                      <p className="text-xs font-bold uppercase tracking-widest text-blue-300">Mixed practice · open any time</p>
+                      <h3 className="text-2xl font-extrabold tracking-tight">All Topics Challenge</h3>
+                      <p className="text-sm text-slate-300 leading-relaxed">
+                        {allTopicsCount > 0
+                          ? `Test yourself across all five skills: ${allTopicsCount} questions at ${levelLabel}.`
+                          : `No ${levelLabel} questions yet. Try another difficulty.`}
                       </p>
-                      <h3 className="text-xl font-bold text-slate-900 tracking-tight">{concept.name}</h3>
-                      <p className="text-sm text-slate-600 leading-relaxed">{CONCEPT_BLURBS[concept.id]}</p>
-                      <p className="text-xs font-semibold text-slate-500 pt-1">
-                        {status === "locked"
-                          ? `Finish ${previous?.name ?? "the skill before"} to open this one.`
-                          : status === "empty"
-                            ? `No ${levelLabel} questions yet. Try another difficulty.`
-                            : `${count} question${count === 1 ? "" : "s"} at ${levelLabel}`}
-                      </p>
-                    </div>
+                    </motion.div>
                     <motion.button
-                      whileHover={canStart ? { scale: 1.02 } : {}}
-                      whileTap={canStart ? { scale: 0.98 } : {}}
-                      onClick={() => canStart && onSelectConcept(concept.id)}
-                      disabled={!canStart}
+                      variants={itemVariants}
+                      whileHover={allTopicsCount > 0 ? { scale: 1.02 } : {}}
+                      whileTap={allTopicsCount > 0 ? { scale: 0.98 } : {}}
+                      onClick={() => allTopicsCount > 0 && onSelectAllTopics()}
+                      disabled={allTopicsCount === 0}
                       className={cn(
                         "shrink-0 px-6 py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2 transition-colors",
                         "focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
-                        !canStart
-                          ? "bg-slate-200 text-slate-500 cursor-not-allowed"
-                          : status === "complete"
-                            ? "bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
-                            : cn(theme.cta, "shadow-md"),
+                        allTopicsCount > 0 ? "bg-white text-slate-900 hover:bg-blue-50" : "bg-white/10 text-slate-500 cursor-not-allowed",
                       )}
                     >
-                      {status === "locked" ? (
+                      Start Challenge <ChevronRight className="w-5 h-5" aria-hidden="true" />
+                    </motion.button>
+                  </div>
+
+                  <motion.div variants={itemVariants} className="rounded-xl bg-white/5 border border-white/10 px-4 py-3.5">
+                    <p className="text-xs font-bold uppercase tracking-widest text-slate-400">The big question</p>
+                    <p className="mt-0.5 text-lg sm:text-xl font-bold tracking-tight">
+                      Can you use all five skills together?
+                    </p>
+                  </motion.div>
+
+                  <motion.div variants={itemVariants} className="space-y-2.5">
+                    <p className="text-xs font-bold uppercase tracking-widest text-slate-400">What it covers</p>
+                    <ul className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-2">
+                      {CONCEPTS.map((c) => {
+                        const CoverIcon = CONCEPT_ICON_COMPONENTS[c.id] ?? ShieldCheck;
+                        const done = completedConcepts.includes(c.id);
+                        return (
+                          <li key={c.id} className="rounded-xl bg-white/5 border border-white/10 px-3 py-2.5 flex md:flex-col items-center md:items-start gap-2 md:gap-1.5">
+                            <CoverIcon className={cn("w-4 h-4 shrink-0", done ? "text-emerald-300" : "text-blue-300")} aria-hidden="true" />
+                            <span className="text-sm font-semibold leading-tight flex-1">{c.name}</span>
+                            <span className={cn("text-xs font-semibold", done ? "text-emerald-300" : "text-slate-400")}>
+                              {done ? "Mission complete" : "Mission to do"}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </motion.div>
+
+                  <motion.p variants={itemVariants} className="text-sm text-slate-300 leading-relaxed">
+                    Real problems rarely fit one skill. This challenge mixes them up, so you have to work out which
+                    one each question is really about. Good for a quick check before class or a final review.
+                  </motion.p>
+                </motion.div>
+              ) : selectedIndex >= 0 ? (
+                (() => {
+                  const concept = CONCEPTS[selectedIndex];
+                  const info = SKILL_INFO[concept.id];
+                  const status = statusOf(selectedIndex);
+                  const Icon = CONCEPT_ICON_COMPONENTS[concept.id] ?? ShieldCheck;
+                  const count = conceptCounts[concept.id] ?? 0;
+                  const canStart = status !== "locked" && status !== "empty";
+                  const previous = CONCEPTS[selectedIndex - 1];
+                  const accent =
+                    status === "complete" ? "text-emerald-700" : status === "next" || status === "open" ? theme.accent : "text-slate-600";
+                  return (
+                    <motion.div
+                      key={concept.id}
+                      custom={direction}
+                      variants={panelVariants}
+                      initial="enter"
+                      animate="center"
+                      exit="exit"
+                      className={cn(
+                        "p-5 sm:p-6 rounded-2xl border space-y-5",
+                        status === "complete" ? "bg-emerald-50 border-emerald-200" : status === "locked" ? "bg-slate-50 border-slate-200" : theme.panel,
+                      )}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                        <motion.div
+                          variants={iconVariants}
+                          className={cn(
+                            "w-14 h-14 rounded-2xl border flex items-center justify-center shrink-0 shadow-sm",
+                            status === "complete"
+                              ? "bg-white border-emerald-200 text-emerald-600"
+                              : status === "locked"
+                                ? "bg-white border-slate-200 text-slate-400"
+                                : cn("bg-white", theme.panelIcon),
+                          )}
+                        >
+                          <Icon className="w-7 h-7" aria-hidden="true" />
+                        </motion.div>
+                        <motion.div variants={itemVariants} className="flex-1 space-y-1">
+                          <p className="text-xs font-bold uppercase tracking-widest text-slate-500">
+                            Skill {String(selectedIndex + 1).padStart(2, "0")}
+                            {" · "}
+                            <span className={accent}>{STATUS_WORDS[status]}</span>
+                          </p>
+                          <h3 className="text-2xl font-extrabold text-slate-900 tracking-tight">{concept.name}</h3>
+                          <p className="text-sm text-slate-600 leading-relaxed">{CONCEPT_BLURBS[concept.id]}</p>
+                          <p className="text-xs font-semibold text-slate-500 pt-1">
+                            {status === "locked"
+                              ? `Finish ${previous?.name ?? "the skill before"} to open this one.`
+                              : status === "empty"
+                                ? `No ${levelLabel} questions yet. Try another difficulty.`
+                                : `${count} question${count === 1 ? "" : "s"} at ${levelLabel}`}
+                          </p>
+                        </motion.div>
+                        <motion.button
+                          variants={itemVariants}
+                          whileHover={canStart ? { scale: 1.02 } : {}}
+                          whileTap={canStart ? { scale: 0.98 } : {}}
+                          onClick={() => canStart && onSelectConcept(concept.id)}
+                          disabled={!canStart}
+                          className={cn(
+                            "shrink-0 px-6 py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2 transition-colors",
+                            "focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
+                            !canStart
+                              ? "bg-slate-200 text-slate-500 cursor-not-allowed"
+                              : status === "complete"
+                                ? "bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
+                                : cn(theme.cta, "shadow-md"),
+                          )}
+                        >
+                          {status === "locked" ? (
+                            <>
+                              <Lock className="w-4 h-4" aria-hidden="true" /> Locked
+                            </>
+                          ) : status === "complete" ? (
+                            <>
+                              <RotateCcw className="w-4 h-4" aria-hidden="true" /> Play again
+                            </>
+                          ) : (
+                            <>
+                              Start mission <ChevronRight className="w-5 h-5" aria-hidden="true" />
+                            </>
+                          )}
+                        </motion.button>
+                      </div>
+
+                      {info && (
                         <>
-                          <Lock className="w-4 h-4" aria-hidden="true" /> Locked
-                        </>
-                      ) : status === "complete" ? (
-                        <>
-                          <RotateCcw className="w-4 h-4" aria-hidden="true" /> Play again
-                        </>
-                      ) : (
-                        <>
-                          Start mission <ChevronRight className="w-5 h-5" aria-hidden="true" />
+                          <motion.div variants={itemVariants} className="rounded-xl bg-white border border-slate-200/70 px-4 py-3.5">
+                            <p className="text-xs font-bold uppercase tracking-widest text-slate-500">The big question</p>
+                            <p className={cn("mt-0.5 text-lg sm:text-xl font-bold tracking-tight", accent)}>{info.bigQuestion}</p>
+                          </motion.div>
+
+                          <div className="grid md:grid-cols-3 gap-3">
+                            <motion.div variants={itemVariants} className="rounded-xl bg-white border border-slate-200/70 p-4 space-y-3">
+                              <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                                <Target className={cn("w-4 h-4", accent)} aria-hidden="true" /> You'll practise
+                              </h4>
+                              <ul className="space-y-2">
+                                {info.practise.map((line) => (
+                                  <li key={line} className="flex gap-2 text-sm text-slate-700 leading-snug">
+                                    <Check className={cn("w-4 h-4 mt-0.5 shrink-0", accent)} strokeWidth={3} aria-hidden="true" />
+                                    {line}
+                                  </li>
+                                ))}
+                              </ul>
+                            </motion.div>
+
+                            <motion.div variants={itemVariants} className="rounded-xl bg-white border border-slate-200/70 p-4 space-y-3">
+                              <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                                <Lightbulb className={cn("w-4 h-4", accent)} aria-hidden="true" /> In real life
+                              </h4>
+                              <p className="text-sm text-slate-700 leading-relaxed">{info.realLife}</p>
+                            </motion.div>
+
+                            <motion.div variants={itemVariants} className="rounded-xl bg-white border border-slate-200/70 p-4 space-y-3">
+                              <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                                <BookOpen className={cn("w-4 h-4", accent)} aria-hidden="true" /> Words to know
+                              </h4>
+                              <dl className="space-y-2">
+                                {info.terms.map((t) => (
+                                  <div key={t.term}>
+                                    <dt className="text-sm font-bold text-slate-900">{t.term}</dt>
+                                    <dd className="text-sm text-slate-600 leading-snug">{t.meaning}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            </motion.div>
+                          </div>
+
+                          <motion.div variants={itemVariants} className="flex flex-wrap items-center gap-2">
+                            <h4 className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-slate-500 mr-1">
+                              <Briefcase className="w-3.5 h-3.5" aria-hidden="true" /> Jobs that use this skill
+                            </h4>
+                            {info.jobs.map((job) => (
+                              <span key={job} className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700">
+                                {job}
+                              </span>
+                            ))}
+                          </motion.div>
                         </>
                       )}
-                    </motion.button>
-                  </motion.div>
-                );
-              })()
-            ) : null}
-          </AnimatePresence>
+                    </motion.div>
+                  );
+                })()
+              ) : null}
+            </AnimatePresence>
+          </div>
         </div>
       </section>
     </div>

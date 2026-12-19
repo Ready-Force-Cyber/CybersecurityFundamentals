@@ -54,7 +54,9 @@ beforeAll(async () => {
     [TSX_CLI, "server.ts"],
     {
       cwd: REPO_ROOT,
-      env: { ...process.env, PORT: String(PORT), APP_PASSWORD: TEST_PASSWORD, DISABLE_HMR: "true" },
+      // TRUST_PROXY: these tests vary X-Forwarded-For to act as different
+      // clients, as a real proxy would set it.
+      env: { ...process.env, PORT: String(PORT), APP_PASSWORD: TEST_PASSWORD, DISABLE_HMR: "true", TRUST_PROXY: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -190,6 +192,29 @@ describe("POST /api/auth/login", () => {
     // Even the correct password is blocked once the bucket is exhausted.
     const stillBlocked = await login(ip, TEST_PASSWORD);
     expect(stillBlocked.status).toBe(429);
+  });
+});
+
+describe("signing out", () => {
+  it("revokes the token on the server, so it stops working at once", async () => {
+    const { token } = (await (await login("10.0.0.51")).json()) as { token: string };
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(token) })).status).toBe(200);
+    const out = await fetch(`${BASE}/api/auth/logout`, { method: "POST", headers: authHeaders(token), body: "{}" });
+    expect(out.status).toBe(200);
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(token) })).status).toBe(401);
+    // A fresh sign-in still works.
+    const again = (await (await login("10.0.0.52")).json()) as { token: string };
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(again.token) })).status).toBe(200);
+  });
+
+  it("does not sign tokens with the password", async () => {
+    // The old scheme was HMAC(sha256("rfc-token-secret:" + password)); a token
+    // forged that way must not be accepted.
+    const crypto = await import("node:crypto");
+    const exp = String(Date.now() + 60_000);
+    const key = crypto.createHash("sha256").update(`rfc-token-secret:${TEST_PASSWORD}`).digest();
+    const forged = `${exp}.${crypto.createHmac("sha256", key).update(exp).digest("hex")}`;
+    expect((await fetch(`${BASE}/api/sessions`, { headers: authHeaders(forged) })).status).toBe(401);
   });
 });
 
@@ -366,6 +391,144 @@ describe("session lifecycle", () => {
     room = await (await fetch(`${BASE}/api/session/${code2}`)).json();
     expect(room.timePerQuestion).toBe(0);
   }, 15_000);
+
+  it("runs a Close Call game over HTTP, with guesses and the answer hidden until the reveal", async () => {
+    const { token } = (await (await login("10.0.0.41")).json()) as { token: string };
+    const post = (path: string, body: unknown, auth = false) =>
+      fetch(`${BASE}/api/session/${path}`, {
+        method: "POST",
+        headers: auth ? authHeaders(token) : { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    const created = await fetch(`${BASE}/api/session`, {
+      method: "POST",
+      headers: authHeaders(token),
+      body: JSON.stringify({ mode: "closecall", questionCount: 5, difficulty: "all", timePerQuestion: 20 }),
+    });
+    const { code } = (await created.json()) as { code: string };
+    const p: any = await (await post(`${code}/join`, { name: "Sam" })).json();
+    await post(`${code}/start`, { durationMinutes: 120 }, true);
+
+    const g = await post(`${code}/closecall/guess`, { playerId: p.playerId, playerToken: p.playerToken, guess: "1,234,567" });
+    expect(g.status).toBe(200);
+    let room: any = await (await fetch(`${BASE}/api/session/${code}`)).json();
+    expect(room.closecall).toMatchObject({ total: 5, phase: "guessing", lockedIn: [p.playerId], result: null });
+    expect(JSON.stringify(room)).not.toContain("1234567");
+
+    // Only the instructor can reveal or move on.
+    expect((await post(`${code}/closecall/reveal`, {})).status).toBe(401);
+    expect((await post(`${code}/closecall/next`, {}, true)).status).toBe(409);
+
+    room = await (await post(`${code}/closecall/reveal`, {}, true)).json();
+    expect(room.closecall.phase).toBe("revealed");
+    expect(typeof room.closecall.result.answer).toBe("number");
+    expect(room.closecall.result.entries[0]).toMatchObject({ playerId: p.playerId, guess: 1_234_567 });
+
+    room = await (await post(`${code}/closecall/next`, {}, true)).json();
+    expect(room.closecall.index).toBe(1);
+
+    await fetch(`${BASE}/api/session/${code}`, { method: "DELETE", headers: authHeaders(token) });
+  });
+
+  it("lets a student leave before the start, with their own token only", async () => {
+    const { token } = (await (await login("10.0.0.43")).json()) as { token: string };
+    const created: any = await (
+      await fetch(`${BASE}/api/session`, { method: "POST", headers: authHeaders(token), body: JSON.stringify({ questionCount: 5 }) })
+    ).json();
+    const join = async (name: string) =>
+      (await (
+        await fetch(`${BASE}/api/session/${created.code}/join`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        })
+      ).json()) as any;
+    const a = await join("Ana");
+    const leave = (playerToken: string) =>
+      fetch(`${BASE}/api/session/${created.code}/leave`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playerId: a.playerId, playerToken }),
+      });
+    expect((await leave("not-the-token")).status).toBe(403);
+    expect((await leave(a.playerToken)).status).toBe(200);
+    const room: any = await (await fetch(`${BASE}/api/session/${created.code}`)).json();
+    expect(room.players).toEqual([]);
+    await fetch(`${BASE}/api/session/${created.code}`, { method: "DELETE", headers: authHeaders(token) });
+  });
+
+  it("hides a live question's answer from the solo check until its turn is over", async () => {
+    const { token } = (await (await login("10.0.0.45")).json()) as { token: string };
+    const post = (path: string, body: unknown, auth = false) =>
+      fetch(`${BASE}${path}`, {
+        method: "POST",
+        headers: auth ? authHeaders(token) : { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const bank: any[] = ((await (await fetch(`${BASE}/api/questions`, { headers: authHeaders(token) })).json()) as any).questions;
+
+    // Live quiz: the served question is locked.
+    const quiz: any = await (await post("/api/session", { questionCount: 3, timePerQuestion: 20 }, true)).json();
+    const p: any = await (await post(`/api/session/${quiz.code}/join`, { name: "Lee" })).json();
+    await post(`/api/session/${quiz.code}/start`, { durationMinutes: 5 }, true);
+    const served: any = await (await post(`/api/session/${quiz.code}/quiz/next`, { playerId: p.playerId, playerToken: p.playerToken })).json();
+    const lookup = await post("/api/questions/check", { questionId: served.question.id, answer: "x" });
+    expect(lookup.status).toBe(423);
+
+    // Game show: a points spin locks its question; the next turn unlocks it.
+    const gs: any = await (await post("/api/session", { mode: "gameshow", teamCount: 2, rounds: 3 }, true)).json();
+    await post(`/api/session/${gs.code}/join`, { name: "Ann" });
+    await post(`/api/session/${gs.code}/start`, { durationMinutes: 120 }, true);
+    let state: any = null;
+    for (let i = 0; i < 12; i++) {
+      state = await (await post(`/api/session/${gs.code}/spin`, {}, true)).json();
+      if (state.gameshow.phase === "question") break;
+      await post(`/api/session/${gs.code}/next-turn`, {}, true);
+    }
+    expect(state.gameshow.phase).toBe("question");
+    const qid = state.gameshow.questionId;
+    expect((await post("/api/questions/check", { questionId: qid, answer: "x" })).status).toBe(423);
+    await post(`/api/session/${gs.code}/next-turn`, {}, true);
+    // Unlocked again unless the same question is also on screen in the quiz above.
+    if (qid !== served.question.id) {
+      const after = await post("/api/questions/check", { questionId: qid, answer: bank.find((q) => q.id === qid).correctAnswer });
+      expect(after.status).toBe(200);
+    }
+
+    for (const c of [quiz.code, gs.code]) await fetch(`${BASE}/api/session/${c}`, { method: "DELETE", headers: authHeaders(token) });
+  }, 20_000);
+
+  it("filters names, throttles joins per address, and lets the instructor remove a player", async () => {
+    const { token } = (await (await login("10.0.0.61")).json()) as { token: string };
+    const created: any = await (
+      await fetch(`${BASE}/api/session`, { method: "POST", headers: authHeaders(token), body: JSON.stringify({ questionCount: 3 }) })
+    ).json();
+    const join = (name: string, ip = "10.9.9.9") =>
+      fetch(`${BASE}/api/session/${created.code}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+        body: JSON.stringify({ name }),
+      });
+    expect((await join("f.u.c.k", "10.9.9.1")).status).toBe(400);
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 61; i++) statuses.push((await join(`Kid ${i}`)).status);
+    expect(statuses.filter((x) => x === 200)).toHaveLength(60);
+    expect(statuses[60]).toBe(429);
+
+    const p: any = await (await join("Remove Me", "10.9.9.2")).json();
+    const post = (path: string, body: unknown, auth = true) =>
+      fetch(`${BASE}/api/session/${created.code}/${path}`, {
+        method: "POST",
+        headers: auth ? authHeaders(token) : { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    expect((await post("remove", { playerId: p.playerId }, false)).status).toBe(401);
+    expect((await post("remove", { playerId: p.playerId })).status).toBe(200);
+    expect((await post("leave", { playerId: p.playerId, playerToken: p.playerToken }, false)).status).toBe(403);
+    await fetch(`${BASE}/api/session/${created.code}`, { method: "DELETE", headers: authHeaders(token) });
+  }, 20_000);
 
   it("returns 404 for a nonexistent session code", async () => {
     const getRes = await fetch(`${BASE}/api/session/ZZZZZZ`);
