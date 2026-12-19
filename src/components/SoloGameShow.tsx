@@ -1,10 +1,25 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import confetti from "canvas-confetti";
-import { AlertTriangle, CheckCircle2, ChevronRight, LogOut, XCircle, Zap } from "lucide-react";
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  HelpCircle,
+  Layers,
+  ListChecks,
+  LogOut,
+  ShieldCheck,
+  Target,
+  XCircle,
+  Zap,
+} from "lucide-react";
 import { cn } from "../lib/utils";
 import { audio } from "../lib/audio";
 import { learnerStandardTags } from "../lib/standards";
+import { SKILL_INFO } from "../lib/skill-info";
 import type { Question } from "../constants";
 import type { AnswerReveal } from "../lib/api";
 import {
@@ -18,6 +33,7 @@ import {
 } from "../lib/gameshow";
 import { Podium } from "./Podium";
 import { GameWheel, nextWheelRotation, SPIN_SECONDS } from "./Wheel";
+import { CONCEPTS, CONCEPT_ICON_COMPONENTS } from "./SoloMap";
 
 // Solo practice as a one-player game show: spin the wheel to set what the
 // next question is worth, answer it, bank the points. Same wheel and scoring
@@ -54,6 +70,30 @@ type Stage = "idle" | "spinning" | "hazard" | "question" | "checking" | "feedbac
  */
 const focusQuietly = (el: HTMLElement | null) => el?.focus({ preventScroll: true });
 const OPTION_KEYS = ["A", "B", "C", "D", "E", "F"];
+
+/** Shared look for the information cards on the dark stage. */
+const CARD = "rounded-2xl border border-white/10 bg-slate-950/75 backdrop-blur-sm";
+const LABEL = "text-xs font-bold uppercase tracking-[0.16em] text-slate-400";
+
+const DIFFICULTY: Record<string, { label: string; dot: string }> = {
+  easy: { label: "Easy", dot: "bg-teal-400" },
+  medium: { label: "Medium", dot: "bg-amber-400" },
+  hard: { label: "Hard", dot: "bg-rose-400" },
+};
+
+/** Everything the screen shows about one of the five skills. */
+function skillOf(conceptId: string | undefined) {
+  const index = CONCEPTS.findIndex((c) => c.id === conceptId);
+  if (index < 0) return null;
+  const id = CONCEPTS[index].id;
+  return {
+    id,
+    index,
+    name: CONCEPTS[index].name,
+    Icon: CONCEPT_ICON_COMPONENTS[id] ?? ShieldCheck,
+    info: SKILL_INFO[id],
+  };
+}
 
 export function SoloGameShow({
   title,
@@ -102,6 +142,23 @@ export function SoloGameShow({
 
   const score = game.teams[0]?.score ?? 0;
   const question = questions[qIndex];
+
+  // What this round practises. A mission is one skill; the All Topics
+  // challenge and a second-chance round mix several. In a mixed round the
+  // skill behind a question is only named after it is answered, because for
+  // some questions naming the skill would give the answer away.
+  const roundSkills = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const q of questions) counts.set(String(q.concept), (counts.get(String(q.concept)) ?? 0) + 1);
+    return [...counts].flatMap(([id, count]) => {
+      const skill = skillOf(id);
+      return skill ? [{ ...skill, count }] : [];
+    });
+  }, [questions]);
+  const roundSkill = roundSkills.length === 1 ? roundSkills[0] : null;
+  const questionSkill = skillOf(question?.concept as string | undefined);
+  const HeaderIcon = roundSkill?.Icon ?? Layers;
+  const rightCount = results.filter(Boolean).length;
   const total = questions.length;
   const isLast = qIndex >= total - 1;
   const segment = game.spin;
@@ -229,31 +286,49 @@ export function SoloGameShow({
 
   return (
     <div ref={root} className="flex-1 flex flex-col gap-5 scroll-mt-4">
-      {/* Header: what you're playing, where you are, your score */}
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-2xl border border-white/10 bg-slate-950/70 backdrop-blur-sm p-4">
-        {/* On a phone the title gets its own row, so it is not squeezed to
+      {/* Header: the skill being practised, where you are, your score */}
+      <div className={cn(CARD, "flex flex-wrap items-center gap-x-6 gap-y-4 p-4 sm:p-5")}>
+        {/* On a phone the skill gets its own row, so it is not squeezed to
             a couple of letters by the progress and score beside it. */}
-        <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
-          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-amber-300">Solo game show</p>
-          <h1 className="text-lg sm:text-xl font-extrabold text-white truncate">{title}</h1>
+        <div className="min-w-0 basis-full md:basis-0 md:flex-1 flex items-center gap-3.5">
+          <span
+            className="h-12 w-12 shrink-0 rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300 flex items-center justify-center"
+            aria-hidden="true"
+          >
+            <HeaderIcon className="w-6 h-6" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-xs font-bold uppercase tracking-[0.16em] text-amber-300">
+              Solo practice · {roundSkill ? `Skill ${roundSkill.index + 1} of ${CONCEPTS.length}` : "Mixed skills"}
+            </p>
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white truncate">{title}</h1>
+            {roundSkill?.info && <p className="text-sm text-slate-300 leading-snug">{roundSkill.info.bigQuestion}</p>}
+          </div>
         </div>
 
-        <div className="mr-auto sm:mr-0">
-          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-400">
-            Question {Math.min(qIndex + 1, total)} of {total}
-          </p>
-          <ol className="mt-1.5 flex flex-wrap gap-1.5" aria-hidden="true">
+        <div className="flex-1 min-w-[9rem] md:flex-none md:w-52">
+          <div className="flex items-baseline justify-between gap-3">
+            <p className={LABEL}>
+              Question {Math.min(qIndex + 1, total)} of {total}
+            </p>
+            {results.length > 0 && (
+              <p className="text-xs font-bold text-emerald-300">
+                {rightCount} of {results.length} right
+              </p>
+            )}
+          </div>
+          <ol className="mt-2 flex gap-1" aria-hidden="true">
             {questions.map((q, i) => (
               <li
                 key={q.id}
                 className={cn(
-                  "h-2.5 w-2.5 rounded-full",
+                  "h-1.5 flex-1 rounded-full transition-colors",
                   i < results.length
                     ? results[i]
                       ? "bg-emerald-400"
                       : "bg-rose-400"
                     : i === qIndex
-                      ? "bg-amber-400 ring-2 ring-amber-400/30"
+                      ? "bg-amber-400"
                       : "bg-white/15",
                 )}
               />
@@ -262,12 +337,12 @@ export function SoloGameShow({
         </div>
 
         <div className="text-right">
-          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-400">Score</p>
+          <p className={LABEL}>Score</p>
           <motion.p
             key={score}
             initial={reducedMotion ? false : { scale: 1.25 }}
             animate={{ scale: 1 }}
-            className="text-2xl font-black font-mono text-white"
+            className="text-2xl font-black font-mono tabular-nums text-white leading-tight"
           >
             {score}
           </motion.p>
@@ -376,20 +451,82 @@ export function SoloGameShow({
                   </p>
                 </Podium>
 
+                {/* Before the first spin: what this round practises, and how it works */}
                 {qIndex === 0 && game.turnsTaken === 0 && stage === "idle" && (
-                  <ul className="rounded-2xl border border-white/10 bg-slate-950/70 backdrop-blur-sm p-4 text-left text-sm text-slate-400 max-w-lg mx-auto space-y-1.5">
-                    <li>
-                      <strong className="text-slate-200">A number</strong> is what your question is worth.
-                    </li>
-                    <li>
-                      <strong className="text-amber-300">Double</strong> makes your next question worth twice as much.
-                    </li>
-                    <li>
-                      <strong className="text-slate-200">Setback</strong> costs {BANKRUPT_PENALTY} points.{" "}
-                      <strong className="text-rose-300">Lose a Turn</strong> means spin again.
-                    </li>
-                    <li>You always get to try every question. Take your time; there is no clock.</li>
-                  </ul>
+                  <div className="grid gap-4 md:grid-cols-2 w-full max-w-3xl mx-auto text-left">
+                    <section className={cn(CARD, "p-5 space-y-4")} aria-labelledby="solo-skill-focus">
+                      <h2 id="solo-skill-focus" className="flex items-center gap-2 text-base font-bold text-white">
+                        <Target className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        {roundSkill ? "Skill focus" : "Skills in this round"}
+                      </h2>
+                      {roundSkill?.info ? (
+                        <>
+                          <div className="space-y-2">
+                            <p className={LABEL}>You'll practise</p>
+                            <ul className="space-y-1.5">
+                              {roundSkill.info.practise.map((line) => (
+                                <li key={line} className="flex gap-2 text-sm text-slate-200 leading-snug">
+                                  <Check className="w-4 h-4 mt-0.5 shrink-0 text-emerald-400" strokeWidth={3} aria-hidden="true" />
+                                  {line}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                          <div className="space-y-2">
+                            <p className={cn(LABEL, "flex items-center gap-1.5")}>
+                              <BookOpen className="w-3.5 h-3.5" aria-hidden="true" /> Words to know
+                            </p>
+                            <dl className="space-y-1.5">
+                              {roundSkill.info.terms.map((t) => (
+                                <div key={t.term} className="text-sm leading-snug">
+                                  <dt className="inline font-bold text-white">{t.term}: </dt>
+                                  <dd className="inline text-slate-300">{t.meaning}</dd>
+                                </div>
+                              ))}
+                            </dl>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <ul className="space-y-2">
+                            {roundSkills.map((skill) => (
+                              <li key={skill.id} className="flex items-center gap-2.5 text-sm text-slate-200">
+                                <skill.Icon className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+                                <span className="flex-1 font-semibold">{skill.name}</span>
+                                <span className="text-xs font-semibold text-slate-400">
+                                  {skill.count} question{skill.count === 1 ? "" : "s"}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                          <p className="text-sm text-slate-300 leading-snug">
+                            Work out which skill each question is about. You'll see it named after you answer.
+                          </p>
+                        </>
+                      )}
+                    </section>
+
+                    <section className={cn(CARD, "p-5 space-y-4")} aria-labelledby="solo-how-it-works">
+                      <h2 id="solo-how-it-works" className="flex items-center gap-2 text-base font-bold text-white">
+                        <ListChecks className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        How this round works
+                      </h2>
+                      <ul className="space-y-2.5 text-sm text-slate-300 leading-snug">
+                        <li>
+                          <strong className="text-white">A number</strong> is what your question is worth.
+                        </li>
+                        <li>
+                          <strong className="text-amber-300">Double</strong> makes your next question worth twice as much.
+                        </li>
+                        <li>
+                          <strong className="text-white">Setback</strong> costs {BANKRUPT_PENALTY} points.{" "}
+                          <strong className="text-rose-300">Lose a Turn</strong> means spin again.
+                        </li>
+                        <li>You always get to try every question. Take your time; there is no clock.</li>
+                        <li>After each answer you'll see why it's right, so a miss still teaches you something.</li>
+                      </ul>
+                    </section>
+                  </div>
                 )}
               </motion.div>
             )}
@@ -436,14 +573,33 @@ export function SoloGameShow({
                 exit={reducedMotion ? undefined : { opacity: 0 }}
                 className="space-y-4"
               >
-                <div className="rounded-3xl border border-white/10 bg-slate-950/70 backdrop-blur-sm p-5 sm:p-7 space-y-5">
+                <div className={cn(CARD, "rounded-3xl p-5 sm:p-7 space-y-5")}>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="px-3 py-1 rounded-full bg-amber-400 text-black text-sm font-black">
                       {segment?.kind === "points" ? `${segment.value} points` : "Question"}
                       {stage !== "feedback" && game.doubleNext ? " ×2" : ""}
                     </span>
-                    <span className="text-[11px] font-bold uppercase tracking-widest text-slate-400">
-                      {String(question.concept ?? "").replace(/_/g, " ")} · {question.difficulty}
+                    {questionSkill && (roundSkill || stage === "feedback") ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/15 bg-white/5 text-xs font-bold text-slate-100">
+                        <questionSkill.Icon className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+                        <span className="sr-only">Skill: </span>
+                        {questionSkill.name}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/15 bg-white/5 text-xs font-bold text-slate-300">
+                        <HelpCircle className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+                        Which skill is this?
+                      </span>
+                    )}
+                    {DIFFICULTY[question.difficulty] && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/15 bg-white/5 text-xs font-bold text-slate-100">
+                        <span className={cn("w-2 h-2 rounded-full", DIFFICULTY[question.difficulty].dot)} aria-hidden="true" />
+                        <span className="sr-only">Difficulty: </span>
+                        {DIFFICULTY[question.difficulty].label}
+                      </span>
+                    )}
+                    <span className={cn(LABEL, "ml-auto")}>
+                      {qIndex + 1} / {total}
                     </span>
                   </div>
 
@@ -524,7 +680,7 @@ export function SoloGameShow({
                     initial={reducedMotion ? false : { opacity: 0, y: 12 }}
                     animate={{ opacity: 1, y: 0 }}
                     className={cn(
-                      "rounded-3xl border p-5 sm:p-6 space-y-3",
+                      "rounded-3xl border p-5 sm:p-6 space-y-4",
                       "backdrop-blur-sm",
                       reveal.correct ? "border-emerald-400/40 bg-[#061a12]/85" : "border-rose-400/40 bg-[#1f0a10]/85",
                     )}
@@ -535,7 +691,29 @@ export function SoloGameShow({
                     {!reveal.correct && game.doubleNext && (
                       <p className="text-sm font-bold text-amber-300">Your Double is still armed for the next question.</p>
                     )}
-                    {reveal.explanation && <p className="text-slate-200 leading-relaxed">{reveal.explanation}</p>}
+                    {reveal.explanation && (
+                      <div className="space-y-1">
+                        <p className={LABEL}>Why</p>
+                        <p className="text-slate-100 leading-relaxed">{reveal.explanation}</p>
+                      </div>
+                    )}
+                    {questionSkill && (
+                      <div className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/5 p-4">
+                        <span
+                          className="h-10 w-10 shrink-0 rounded-xl border border-white/10 bg-white/5 text-amber-300 flex items-center justify-center"
+                          aria-hidden="true"
+                        >
+                          <questionSkill.Icon className="w-5 h-5" />
+                        </span>
+                        <div className="min-w-0 space-y-0.5">
+                          <p className={LABEL}>Skill you just practised</p>
+                          <p className="font-bold text-white">{questionSkill.name}</p>
+                          {questionSkill.info && (
+                            <p className="text-sm text-slate-300 leading-snug">{questionSkill.info.bigQuestion}</p>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     <StandardsTags question={question} />
                     <button
                       onClick={proceed}
@@ -589,21 +767,24 @@ function StandardsTags({ question }: { question: Question }) {
   const tags = learnerStandardTags(question);
   if (tags.length === 0) return null;
   return (
-    <ul className="flex flex-wrap gap-2" aria-label="Standards this question covers">
-      {tags.map((tag) => (
-        <li
-          key={tag.label}
-          title={tag.title}
-          className={cn(
-            "rounded-full border px-2.5 py-1 text-[11px] font-semibold",
-            tag.anchor === "student"
-              ? "border-sky-400/30 bg-sky-400/10 text-sky-200"
-              : "border-white/15 bg-white/5 text-slate-300",
-          )}
-        >
-          {tag.label}
-        </li>
-      ))}
-    </ul>
+    <div className="space-y-1.5">
+      <p className={LABEL} id="solo-standards-label">Standards this covers</p>
+      <ul className="flex flex-wrap gap-2" aria-labelledby="solo-standards-label">
+        {tags.map((tag) => (
+          <li
+            key={tag.label}
+            title={tag.title}
+            className={cn(
+              "rounded-full border px-2.5 py-1 text-xs font-semibold",
+              tag.anchor === "student"
+                ? "border-sky-400/30 bg-sky-400/10 text-sky-200"
+                : "border-white/15 bg-white/5 text-slate-300",
+            )}
+          >
+            {tag.label}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
