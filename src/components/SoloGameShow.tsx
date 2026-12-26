@@ -13,6 +13,8 @@ import {
   LogOut,
   ShieldCheck,
   Target,
+  Volume2,
+  VolumeX,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -20,6 +22,7 @@ import { cn } from "../lib/utils";
 import { audio } from "../lib/audio";
 import { learnerStandardTags } from "../lib/standards";
 import { SKILL_INFO } from "../lib/skill-info";
+import { SKILL_LEVELS, goalSentence, roundGoals, type LevelProgress, type SkillLevel } from "../lib/campaign";
 import type { Question } from "../constants";
 import type { AnswerReveal } from "../lib/api";
 import {
@@ -58,6 +61,15 @@ export interface SoloGameShowProps {
   onFinish: (result: { score: number; history: SoloHistoryEntry[] }) => void;
   onExit: () => void;
   reducedMotion?: boolean;
+  /**
+   * What this mission can earn: the skill's levels as they stood before the
+   * round, and the questions already answered correctly. Left out for rounds
+   * that earn nothing (the All Topics challenge).
+   */
+  goal?: { levels: Record<SkillLevel, LevelProgress>; masteredIds: string[] };
+  /** Whether sound effects are on, and how to change that. */
+  sound: boolean;
+  onSoundChange: (on: boolean) => void;
 }
 
 type Stage = "idle" | "spinning" | "hazard" | "question" | "checking" | "feedback";
@@ -102,12 +114,24 @@ export function SoloGameShow({
   onFinish,
   onExit,
   reducedMotion = false,
+  goal,
+  sound,
+  onSoundChange,
 }: SoloGameShowProps) {
   // Keep the set we started with: the bank can be refetched mid-round, which
   // would otherwise reshuffle the options under the learner.
   const [questions] = useState(() => incoming);
   const [game, setGame] = useState(createSoloGameShowState);
-  const [stage, setStage] = useState<Stage>("idle");
+  const [stage, setStageState] = useState<Stage>("idle");
+  // The stage as it is right now. A button that is fading out still holds the
+  // handler from its last render, so a quick second click on it would act on
+  // an old stage (and skip a question). Handlers check this instead.
+  const stageNow = useRef<Stage>("idle");
+  const setStage = (next: Stage) => {
+    stageNow.current = next;
+    setStageState(next);
+  };
+  const finished = useRef(false);
   const [qIndex, setQIndex] = useState(0);
   const [rotation, setRotation] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
@@ -163,8 +187,29 @@ export function SoloGameShow({
   const isLast = qIndex >= total - 1;
   const segment = game.spin;
 
+  // Which level(s) this round plays, and how close the learner is to earning
+  // each. Points are for fun; a level is earned by right answers.
+  const roundLevels = useMemo(
+    () => SKILL_LEVELS.filter((level) => questions.some((q) => q.difficulty === level)),
+    [questions],
+  );
+  const levelText =
+    roundLevels.length === 1 ? `${DIFFICULTY[roundLevels[0]].label} level` : roundLevels.length > 1 ? "Mixed levels" : null;
+  const [goalAtStart] = useState(() => goal);
+  const goals = useMemo(
+    () =>
+      goalAtStart
+        ? roundGoals(goalAtStart.levels, goalAtStart.masteredIds, questions, results).map((g) => ({
+            ...g,
+            label: DIFFICULTY[g.level].label,
+          }))
+        : [],
+    [goalAtStart, questions, results],
+  );
+  const goalLine = goalSentence(goals, (level) => DIFFICULTY[level].label);
+
   const spin = () => {
-    if (stage !== "idle" || !question) return;
+    if (stageNow.current !== "idle" || !question) return;
     const landed = spinWheel();
     const index = WHEEL.findIndex((s) => s.id === landed.id);
     setRotation((r) => nextWheelRotation(r, index));
@@ -200,7 +245,7 @@ export function SoloGameShow({
   };
 
   const answer = async (option: string) => {
-    if (stage !== "question" || !question) return;
+    if (stageNow.current !== "question" || !question) return;
     setPicked(option);
     setCheckError(false);
     setStage("checking");
@@ -237,13 +282,15 @@ export function SoloGameShow({
 
   /** Move on from a hazard card or from answer feedback. */
   const proceed = () => {
-    if (stage === "hazard") {
+    if (stageNow.current === "hazard") {
       setGame((g) => soloContinue(g, total - qIndex));
       setStage("idle");
       return;
     }
-    if (stage !== "feedback") return;
+    if (stageNow.current !== "feedback") return;
     if (isLast) {
+      if (finished.current) return;
+      finished.current = true;
       onFinish({ score, history: history.current });
       return;
     }
@@ -287,12 +334,14 @@ export function SoloGameShow({
   return (
     <div ref={root} className="flex-1 flex flex-col gap-5 scroll-mt-4">
       {/* Header: the skill being practised, where you are, your score */}
-      <div className={cn(CARD, "flex flex-wrap items-center gap-x-6 gap-y-4 p-4 sm:p-5")}>
-        {/* On a phone the skill gets its own row, so it is not squeezed to
-            a couple of letters by the progress and score beside it. */}
-        <div className="min-w-0 basis-full md:basis-0 md:flex-1 flex items-center gap-3.5">
+      <div className={cn(CARD, "flex flex-wrap items-center gap-x-3 sm:gap-x-6 gap-y-3 sm:gap-y-4 p-4 sm:p-5")}>
+        {/* Below a large screen the header is two short rows: the skill with
+            the sound and leave buttons, then progress and score. That keeps
+            the skill's name whole, and the wheel and spin button (or the
+            question) on the first screen. */}
+        <div className="order-1 min-w-[10rem] sm:min-w-[60%] lg:min-w-0 flex-1 flex items-center gap-3.5">
           <span
-            className="h-12 w-12 shrink-0 rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300 flex items-center justify-center"
+            className="hidden sm:flex h-12 w-12 shrink-0 rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300 items-center justify-center"
             aria-hidden="true"
           >
             <HeaderIcon className="w-6 h-6" />
@@ -300,13 +349,16 @@ export function SoloGameShow({
           <div className="min-w-0">
             <p className="text-xs font-bold uppercase tracking-[0.16em] text-amber-300">
               Solo practice · {roundSkill ? `Skill ${roundSkill.index + 1} of ${CONCEPTS.length}` : "Mixed skills"}
+              {levelText && <span data-testid="round-level"> · {levelText}</span>}
             </p>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white truncate">{title}</h1>
-            {roundSkill?.info && <p className="text-sm text-slate-300 leading-snug">{roundSkill.info.bigQuestion}</p>}
+            {roundSkill?.info && (
+              <p className="hidden sm:block text-sm text-slate-300 leading-snug">{roundSkill.info.bigQuestion}</p>
+            )}
           </div>
         </div>
 
-        <div className="flex-1 min-w-[9rem] md:flex-none md:w-52">
+        <div className="order-3 lg:order-2 flex-1 min-w-[9rem] lg:flex-none lg:w-52">
           <div className="flex items-baseline justify-between gap-3">
             <p className={LABEL}>
               Question {Math.min(qIndex + 1, total)} of {total}
@@ -336,7 +388,7 @@ export function SoloGameShow({
           </ol>
         </div>
 
-        <div className="text-right">
+        <div className="order-4 lg:order-3 text-right">
           <p className={LABEL}>Score</p>
           <motion.p
             key={score}
@@ -347,6 +399,27 @@ export function SoloGameShow({
             {score}
           </motion.p>
         </div>
+
+        <div className="order-2 lg:order-4 flex items-center gap-2">
+        <button
+          onClick={() => onSoundChange(!sound)}
+          aria-pressed={sound}
+          aria-label="Sound"
+          title={sound ? "Sound is on. Click to turn it off." : "Sound is off. Click to turn it on."}
+          data-testid="sound-toggle"
+          className={cn(
+            "inline-flex items-center gap-2 p-2.5 rounded-xl border transition-colors",
+            "focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300",
+            sound
+              ? "bg-white/5 border-white/10 text-slate-200 hover:text-white hover:bg-white/10"
+              : "bg-rose-500/10 border-rose-400/30 text-rose-200 hover:bg-rose-500/20",
+          )}
+        >
+          {sound ? <Volume2 className="w-5 h-5" aria-hidden="true" /> : <VolumeX className="w-5 h-5" aria-hidden="true" />}
+          <span className="hidden sm:inline text-xs font-bold" aria-hidden="true">
+            {sound ? "Sound on" : "Sound off"}
+          </span>
+        </button>
 
         {confirmLeave ? (
           <div className="flex items-center gap-2" role="alertdialog" aria-label="Leave this round?">
@@ -375,16 +448,84 @@ export function SoloGameShow({
             <LogOut className="w-5 h-5" aria-hidden="true" />
           </button>
         )}
+        </div>
+
+        {/* The goal: what earns the level. Points are the game; this is the progress. */}
+        {goalLine && (
+          <div
+            data-testid="mission-goal"
+            className="order-5 basis-full flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-white/10 pt-3"
+          >
+            {/* On a phone, show the shorter of the two: the sentence for one
+                level, the chips for several. */}
+            <p
+              className={cn(
+                "items-center gap-2 text-sm font-semibold text-slate-100",
+                goals.length > 1 ? "hidden sm:flex" : "flex",
+              )}
+            >
+              <Target className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+              <span>
+                <span className="font-black uppercase tracking-[0.14em] text-xs text-amber-300 mr-2">Goal</span>
+                {goalLine}
+              </span>
+            </p>
+            <ul
+              className={cn("flex-wrap gap-2 sm:ml-auto", goals.length === 1 ? "hidden sm:flex" : "flex")}
+              aria-label="Levels in this round"
+            >
+              {goals.map((g) => (
+                <li
+                  key={g.level}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-bold",
+                    g.earned
+                      ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
+                      : "border-white/15 bg-white/5 text-slate-200",
+                  )}
+                >
+                  {g.earned ? (
+                    <Check className="w-3.5 h-3.5" strokeWidth={3} aria-hidden="true" />
+                  ) : (
+                    <span className={cn("w-2 h-2 rounded-full", DIFFICULTY[g.level].dot)} aria-hidden="true" />
+                  )}
+                  {g.label}:{" "}
+                  {g.earned ? (
+                    "earned"
+                  ) : (
+                    <>
+                      {/* Short form on a phone, so three levels fit one row */}
+                      <span className="sm:hidden" aria-hidden="true">
+                        {g.mastered}/{g.needed}
+                      </span>
+                      <span className="sr-only sm:not-sr-only">
+                        {g.mastered} of {g.needed} right
+                      </span>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
 
       <p className="sr-only" role="status" aria-live="polite">
         {announcement}
       </p>
 
-      <div className="flex-1 grid gap-6 lg:gap-10 lg:grid-cols-[auto_1fr] items-start">
+      {/* Wheel and podium share one screen: side by side from tablet width
+          while spinning; with a question up, only on a large screen (on a
+          smaller one the wheel shrinks above the question instead). */}
+      <div
+        className={cn(
+          "flex-1 grid gap-5 md:gap-6 lg:gap-10 items-start lg:grid-cols-[auto_1fr]",
+          !showingQuestion && "md:grid-cols-[auto_1fr]",
+        )}
+      >
         {/* The wheel. On small screens it shrinks out of the way once a
             question is up, so the question is not pushed below the fold. */}
-        <div className="flex flex-col items-center gap-3">
+        <div className={cn("flex flex-col items-center gap-3", !showingQuestion && "md:self-center")}>
           <GameWheel
             rotation={rotation}
             duration={reducedMotion ? 0 : SPIN_SECONDS}
@@ -393,8 +534,12 @@ export function SoloGameShow({
             onSpinStart={() => audio.playWheelWhoosh()}
             onLand={() => audio.playWheelLand()}
             className={cn(
-              "transition-[width] duration-300 lg:w-[300px]",
-              showingQuestion ? "w-28" : "w-64 sm:w-72",
+              "transition-[width] duration-300",
+              // On a large screen the wheel is as big as the window's height
+              // allows, so a short laptop screen still shows all of it.
+              showingQuestion
+                ? "w-28 lg:w-[280px]"
+                : "w-52 sm:w-64 md:w-[300px] lg:w-[clamp(260px,calc(100dvh_-_19rem),400px)]",
             )}
           />
           {game.doubleNext && (
@@ -451,83 +596,6 @@ export function SoloGameShow({
                   </p>
                 </Podium>
 
-                {/* Before the first spin: what this round practises, and how it works */}
-                {qIndex === 0 && game.turnsTaken === 0 && stage === "idle" && (
-                  <div className="grid gap-4 md:grid-cols-2 w-full max-w-3xl mx-auto text-left">
-                    <section className={cn(CARD, "p-5 space-y-4")} aria-labelledby="solo-skill-focus">
-                      <h2 id="solo-skill-focus" className="flex items-center gap-2 text-base font-bold text-white">
-                        <Target className="w-4 h-4 text-amber-300" aria-hidden="true" />
-                        {roundSkill ? "Skill focus" : "Skills in this round"}
-                      </h2>
-                      {roundSkill?.info ? (
-                        <>
-                          <div className="space-y-2">
-                            <p className={LABEL}>You'll practice</p>
-                            <ul className="space-y-1.5">
-                              {roundSkill.info.practise.map((line) => (
-                                <li key={line} className="flex gap-2 text-sm text-slate-200 leading-snug">
-                                  <Check className="w-4 h-4 mt-0.5 shrink-0 text-emerald-400" strokeWidth={3} aria-hidden="true" />
-                                  {line}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                          <div className="space-y-2">
-                            <p className={cn(LABEL, "flex items-center gap-1.5")}>
-                              <BookOpen className="w-3.5 h-3.5" aria-hidden="true" /> Words to know
-                            </p>
-                            <dl className="space-y-1.5">
-                              {roundSkill.info.terms.map((t) => (
-                                <div key={t.term} className="text-sm leading-snug">
-                                  <dt className="inline font-bold text-white">{t.term}: </dt>
-                                  <dd className="inline text-slate-300">{t.meaning}</dd>
-                                </div>
-                              ))}
-                            </dl>
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <ul className="space-y-2">
-                            {roundSkills.map((skill) => (
-                              <li key={skill.id} className="flex items-center gap-2.5 text-sm text-slate-200">
-                                <skill.Icon className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
-                                <span className="flex-1 font-semibold">{skill.name}</span>
-                                <span className="text-xs font-semibold text-slate-400">
-                                  {skill.count} question{skill.count === 1 ? "" : "s"}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                          <p className="text-sm text-slate-300 leading-snug">
-                            Work out which skill each question is about. You'll see it named after you answer.
-                          </p>
-                        </>
-                      )}
-                    </section>
-
-                    <section className={cn(CARD, "p-5 space-y-4")} aria-labelledby="solo-how-it-works">
-                      <h2 id="solo-how-it-works" className="flex items-center gap-2 text-base font-bold text-white">
-                        <ListChecks className="w-4 h-4 text-amber-300" aria-hidden="true" />
-                        How this round works
-                      </h2>
-                      <ul className="space-y-2.5 text-sm text-slate-300 leading-snug">
-                        <li>
-                          <strong className="text-white">A number</strong> is what your question is worth.
-                        </li>
-                        <li>
-                          <strong className="text-amber-300">Double</strong> makes your next question worth twice as much.
-                        </li>
-                        <li>
-                          <strong className="text-white">Setback</strong> costs {BANKRUPT_PENALTY} points.{" "}
-                          <strong className="text-rose-300">Lose a Turn</strong> means spin again.
-                        </li>
-                        <li>You always get to try every question. Take your time; there is no clock.</li>
-                        <li>After each answer you'll see why it's right, so a miss still teaches you something.</li>
-                      </ul>
-                    </section>
-                  </div>
-                )}
               </motion.div>
             )}
 
@@ -734,6 +802,84 @@ export function SoloGameShow({
           </AnimatePresence>
         </div>
       </div>
+
+                {/* Before the first spin: what this round practises, and how it works */}
+                {qIndex === 0 && game.turnsTaken === 0 && stage === "idle" && (
+                  <div className="grid gap-4 md:grid-cols-2 w-full text-left">
+                    <section className={cn(CARD, "p-5 space-y-4")} aria-labelledby="solo-skill-focus">
+                      <h2 id="solo-skill-focus" className="flex items-center gap-2 text-base font-bold text-white">
+                        <Target className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        {roundSkill ? "Skill focus" : "Skills in this round"}
+                      </h2>
+                      {roundSkill?.info ? (
+                        <>
+                          <div className="space-y-2">
+                            <p className={LABEL}>You'll practice</p>
+                            <ul className="space-y-1.5">
+                              {roundSkill.info.practise.map((line) => (
+                                <li key={line} className="flex gap-2 text-sm text-slate-200 leading-snug">
+                                  <Check className="w-4 h-4 mt-0.5 shrink-0 text-emerald-400" strokeWidth={3} aria-hidden="true" />
+                                  {line}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                          <div className="space-y-2">
+                            <p className={cn(LABEL, "flex items-center gap-1.5")}>
+                              <BookOpen className="w-3.5 h-3.5" aria-hidden="true" /> Words to know
+                            </p>
+                            <dl className="space-y-1.5">
+                              {roundSkill.info.terms.map((t) => (
+                                <div key={t.term} className="text-sm leading-snug">
+                                  <dt className="inline font-bold text-white">{t.term}: </dt>
+                                  <dd className="inline text-slate-300">{t.meaning}</dd>
+                                </div>
+                              ))}
+                            </dl>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <ul className="space-y-2">
+                            {roundSkills.map((skill) => (
+                              <li key={skill.id} className="flex items-center gap-2.5 text-sm text-slate-200">
+                                <skill.Icon className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+                                <span className="flex-1 font-semibold">{skill.name}</span>
+                                <span className="text-xs font-semibold text-slate-400">
+                                  {skill.count} question{skill.count === 1 ? "" : "s"}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                          <p className="text-sm text-slate-300 leading-snug">
+                            Work out which skill each question is about. You'll see it named after you answer.
+                          </p>
+                        </>
+                      )}
+                    </section>
+
+                    <section className={cn(CARD, "p-5 space-y-4")} aria-labelledby="solo-how-it-works">
+                      <h2 id="solo-how-it-works" className="flex items-center gap-2 text-base font-bold text-white">
+                        <ListChecks className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        How this round works
+                      </h2>
+                      <ul className="space-y-2.5 text-sm text-slate-300 leading-snug">
+                        <li>
+                          <strong className="text-white">A number</strong> is what your question is worth.
+                        </li>
+                        <li>
+                          <strong className="text-amber-300">Double</strong> makes your next question worth twice as much.
+                        </li>
+                        <li>
+                          <strong className="text-white">Setback</strong> costs {BANKRUPT_PENALTY} points.{" "}
+                          <strong className="text-rose-300">Lose a Turn</strong> means spin again.
+                        </li>
+                        <li>You always get to try every question. Take your time; there is no clock.</li>
+                        <li>After each answer you'll see why it's right, so a miss still teaches you something.</li>
+                      </ul>
+                    </section>
+                  </div>
+                )}
     </div>
   );
 }

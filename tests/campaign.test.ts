@@ -4,6 +4,9 @@ import {
   hasPassedConcept,
   getMissedQuestions,
   nextConceptId,
+  roundGoals,
+  goalSentence,
+  type LevelProgress,
   type AttemptEntry,
 } from "../src/lib/campaign";
 import type { Question, ConceptId } from "../src/constants";
@@ -209,5 +212,62 @@ describe("missionSize", () => {
     expect(missionSize(p, "easy")).toBe(2);
     expect(missionSize(p, "hard")).toBe(1);
     expect(missionSize(p, "all")).toBe(4);
+  });
+});
+
+describe("roundGoals and goalSentence", () => {
+  const level = (mastered: number, total = 3): LevelProgress => {
+    const needed = Math.ceil((total * 80) / 100);
+    return { total, mastered, needed, earned: total > 0 && mastered >= needed };
+  };
+  const fresh = { easy: level(0), medium: level(0), hard: level(0) };
+  const easyRound = [
+    { id: "e1", difficulty: "easy" },
+    { id: "e2", difficulty: "easy" },
+    { id: "e3", difficulty: "easy" },
+  ];
+  const label = (l: string) => l[0].toUpperCase() + l.slice(1);
+  const say = (...args: Parameters<typeof roundGoals>) => goalSentence(roundGoals(...args), label);
+
+  it("only lists the levels the round plays", () => {
+    expect(roundGoals(fresh, [], easyRound, []).map((g) => g.level)).toEqual(["easy"]);
+  });
+
+  it("states the goal at the start, counts down, and announces the level when earned", () => {
+    expect(say(fresh, [], easyRound, [])).toBe("Get 3 right to earn the Easy level.");
+    expect(say(fresh, [], easyRound, [true])).toBe("Get 2 more right to earn the Easy level.");
+    expect(say(fresh, [], easyRound, [true, true, true])).toBe("Easy level earned!");
+  });
+
+  it("says so when a miss puts the level out of reach this round", () => {
+    const goals = roundGoals(fresh, [], easyRound, [false]);
+    expect(goals[0].reachable).toBe(false);
+    expect(goalSentence(goals, label)).toMatch(/^You need 3 right to earn the Easy level\./);
+  });
+
+  it("counts questions answered correctly in earlier rounds, and never twice", () => {
+    const before = { ...fresh, easy: level(2) };
+    // e1 and e2 were right before; only e3 can add to the count.
+    expect(say(before, ["e1", "e2"], easyRound, [])).toBe("Get 1 more right to earn the Easy level.");
+    expect(roundGoals(before, ["e1", "e2"], easyRound, [true, true])[0].mastered).toBe(2);
+    // Missing an already-mastered question does not put the level out of reach.
+    expect(roundGoals(before, ["e1", "e2"], easyRound, [false])[0].reachable).toBe(true);
+    expect(say(before, ["e1", "e2"], easyRound, [false, true, true])).toBe("Easy level earned!");
+  });
+
+  it("calls a round on an already-earned level practice", () => {
+    const before = { ...fresh, easy: { ...level(3) } };
+    expect(say(before, ["e1", "e2", "e3"], easyRound, [])).toMatch(/already earned the Easy level/);
+  });
+
+  it("gives one general line for a round across several levels", () => {
+    const mixed = [...easyRound, { id: "m1", difficulty: "medium" }, { id: "h1", difficulty: "hard" }];
+    const goals = roundGoals(fresh, [], mixed, [true, true, true]);
+    expect(goals.map((g) => g.earned)).toEqual([true, false, false]);
+    expect(goalSentence(goals, label)).toMatch(/Earn every level to complete the skill/);
+  });
+
+  it("has nothing to say when the round earns nothing", () => {
+    expect(goalSentence([], label)).toBeNull();
   });
 });

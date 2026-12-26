@@ -2604,6 +2604,13 @@ export default function App() {
                 }}
                 onExit={handleExitGame}
                 reducedMotion={!!prefersReducedMotion}
+                goal={
+                  !soloAllTopics && activeCampaignConcept && campaignProgress
+                    ? { levels: campaignProgress.levels, masteredIds: masteredQuestions }
+                    : undefined
+                }
+                sound={prefs.sound}
+                onSoundChange={(sound) => updatePrefs({ sound })}
               />
             </motion.div>
           )}

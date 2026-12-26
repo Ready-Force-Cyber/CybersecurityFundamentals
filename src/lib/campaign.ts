@@ -160,3 +160,68 @@ export function missionSize(progress: SkillProgress, level: "all" | SkillLevel):
   if (level === "all") return SKILL_LEVELS.reduce((sum, l) => sum + progress.levels[l].total, 0);
   return progress.levels[level].total;
 }
+
+/** Where one level stands part-way through a round. */
+export interface RoundGoal {
+  level: SkillLevel;
+  needed: number;
+  /** Questions of this level answered correctly, before and during the round. */
+  mastered: number;
+  earnedBefore: boolean;
+  earned: boolean;
+  /** Whether the questions left in the round are enough to earn the level. */
+  reachable: boolean;
+}
+
+/**
+ * The goal for each level a round plays: how many right answers the level
+ * needs, how many the learner has, and whether the round can still earn it.
+ * `results` holds right/wrong for the questions answered so far, in order.
+ */
+export function roundGoals(
+  levelsBefore: Record<SkillLevel, LevelProgress>,
+  masteredIds: Iterable<string>,
+  questions: { id: string; difficulty?: string }[],
+  results: boolean[],
+): RoundGoal[] {
+  const already = new Set(masteredIds);
+  return SKILL_LEVELS.filter((level) => questions.some((q) => q.difficulty === level)).map((level) => {
+    const before = levelsBefore[level];
+    let gained = 0;
+    let stillToCome = 0;
+    questions.forEach((q, i) => {
+      if (q.difficulty !== level || already.has(q.id)) return;
+      if (i >= results.length) stillToCome++;
+      else if (results[i]) gained++;
+    });
+    const mastered = Math.min(before.total, before.mastered + gained);
+    return {
+      level,
+      needed: before.needed,
+      mastered,
+      earnedBefore: before.earned,
+      earned: before.earned || (before.total > 0 && mastered >= before.needed),
+      reachable: mastered + stillToCome >= before.needed,
+    };
+  });
+}
+
+/** One plain sentence telling the learner what the round's goal is right now. */
+export function goalSentence(goals: RoundGoal[], labelOf: (level: SkillLevel) => string): string | null {
+  if (goals.length === 0) return null;
+  if (goals.length > 1) {
+    return goals.every((g) => g.earned)
+      ? "Every level in this round is earned."
+      : "Get a level's questions right to earn it. Earn every level to complete the skill.";
+  }
+  const g = goals[0];
+  const label = labelOf(g.level);
+  if (g.earnedBefore) return `You have already earned the ${label} level. This round is practice.`;
+  if (g.earned) return `${label} level earned!`;
+  if (!g.reachable) {
+    return `You need ${g.needed} right to earn the ${label} level. Finish the round, then practice the ones you missed.`;
+  }
+  return g.mastered === 0
+    ? `Get ${g.needed} right to earn the ${label} level.`
+    : `Get ${g.needed - g.mastered} more right to earn the ${label} level.`;
+}
