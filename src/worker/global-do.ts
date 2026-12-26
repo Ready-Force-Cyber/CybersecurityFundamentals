@@ -4,7 +4,7 @@
 // the editable question bank, the login rate-limit counters, and a registry of
 // active room codes (so the dashboard and metrics can enumerate sessions).
 import { CYBER_QUESTIONS } from "../server-data/question-bank";
-import { reconcileBank } from "../lib/questions";
+import { mergeNewBuiltIns, reconcileBank } from "../lib/questions";
 import { addQuestion, updateQuestion, removeQuestion, validateBank } from "../lib/bank-edits";
 import type { Question } from "../constants";
 import { type LiveLocks, addLock, removeLock, isLocked } from "../lib/live-lock";
@@ -43,10 +43,23 @@ export class GlobalDO {
       // A bank saved before a schema field existed would otherwise be served
       // forever, silently disabling anything that depends on that field.
       // Patch in the missing metadata and persist the repair once.
-      const { questions, repaired } = reconcileBank(stored, CYBER_QUESTIONS);
-      if (repaired) await storage.put("questions", questions);
-      return questions;
+      const { questions: patched, repaired } = reconcileBank(stored, CYBER_QUESTIONS);
+      // Questions added to the built-in bank since this copy was saved join
+      // it once. Ones an instructor has removed are not brought back.
+      const offered = await storage.get<string[]>("builtInOffered");
+      const merged = mergeNewBuiltIns(patched, CYBER_QUESTIONS, offered);
+      if (repaired || merged.added > 0) await storage.put("questions", merged.questions);
+      if (!offered || offered.length !== merged.offered.length) {
+        await storage.put("builtInOffered", merged.offered);
+      }
+      return merged.questions;
     };
+
+    /**
+     * A bank saved by an instructor from this release on has seen every
+     * built-in question there is, so none is added to it behind their back.
+     */
+    const markBuiltInsOffered = () => storage.put("builtInOffered", CYBER_QUESTIONS.map((q) => q.id));
 
     /**
      * The token-signing secret: random, kept only here. A new password (a new
@@ -93,6 +106,7 @@ export class GlobalDO {
         const checked = validateBank(body.questions);
         if (!checked.ok) return json({ error: checked.error }, checked.status);
         await storage.put("questions", checked.value);
+        await markBuiltInsOffered();
         return json({ questions: checked.value });
       }
 
@@ -110,6 +124,7 @@ export class GlobalDO {
               : removeQuestion(bank, String(body.id ?? ""));
         if (!result.ok) return json({ error: result.error }, result.status);
         await storage.put("questions", result.value.bank);
+        await markBuiltInsOffered();
         return json(
           { question: result.value.question, questions: result.value.bank },
           action === "questions:add" ? 201 : 200,

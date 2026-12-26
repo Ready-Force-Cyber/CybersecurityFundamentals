@@ -99,3 +99,115 @@ describe("nextConceptId", () => {
     expect(visited).toEqual(CONCEPTS.map((c) => c.id));
   });
 });
+
+// ---------------------------------------------------------------------------
+// Level-by-level skill progress
+// ---------------------------------------------------------------------------
+import { skillProgress, correctQuestionIds, nextLevelToPlay, estimateMinutes } from "../src/lib/campaign";
+
+type BankItem = { id: string; concept: ConceptId; difficulty: "easy" | "medium" | "hard" };
+const item = (id: string, difficulty: BankItem["difficulty"], concept = "integrity"): BankItem => ({
+  id,
+  concept: concept as ConceptId,
+  difficulty,
+});
+/** One question per level, like the built-in bank. */
+const THIN = [item("e1", "easy"), item("m1", "medium"), item("h1", "hard"), item("x", "easy", "availability")];
+
+describe("skillProgress", () => {
+  it("starts with nothing earned", () => {
+    const p = skillProgress(THIN, "integrity", []);
+    expect(p.available).toBe(3);
+    expect(p.earnedCount).toBe(0);
+    expect(p.complete).toBe(false);
+  });
+
+  it("one right answer earns one level, not the skill", () => {
+    const p = skillProgress(THIN, "integrity", ["e1"]);
+    expect(p.levels.easy.earned).toBe(true);
+    expect(p.levels.medium.earned).toBe(false);
+    expect(p.earnedCount).toBe(1);
+    expect(p.complete).toBe(false);
+  });
+
+  it("is complete only when every level is earned, however the learner got there", () => {
+    expect(skillProgress(THIN, "integrity", ["e1", "m1"]).complete).toBe(false);
+    expect(skillProgress(THIN, "integrity", new Set(["h1", "e1", "m1"])).complete).toBe(true);
+  });
+
+  it("ignores questions from other skills and unknown ids", () => {
+    const p = skillProgress(THIN, "integrity", ["x", "nope"]);
+    expect(p.earnedCount).toBe(0);
+  });
+
+  it("needs 80% of a level's questions, rounded up", () => {
+    const five = ["a", "b", "c", "d", "e"].map((id) => item(id, "easy"));
+    expect(skillProgress(five, "integrity", ["a", "b", "c"]).levels.easy).toMatchObject({ total: 5, needed: 4, earned: false });
+    expect(skillProgress(five, "integrity", ["a", "b", "c", "d"]).levels.easy.earned).toBe(true);
+  });
+
+  it("skips levels with no questions, and never completes an empty skill", () => {
+    const easyOnly = [item("a", "easy")];
+    const p = skillProgress(easyOnly, "integrity", ["a"]);
+    expect(p.available).toBe(1);
+    expect(p.levels.hard).toMatchObject({ total: 0, earned: false });
+    expect(p.complete).toBe(true);
+    expect(skillProgress([], "integrity", ["a"]).complete).toBe(false);
+  });
+});
+
+describe("correctQuestionIds", () => {
+  it("lists each correctly answered question once", () => {
+    expect(correctQuestionIds([attempt("a", true), attempt("b", false), attempt("a", true)])).toEqual(["a"]);
+  });
+});
+
+describe("nextLevelToPlay", () => {
+  it("stays on a mixed round until the skill is complete", () => {
+    expect(nextLevelToPlay(skillProgress(THIN, "integrity", ["e1"]), "all")).toBe("all");
+    expect(nextLevelToPlay(skillProgress(THIN, "integrity", ["e1", "m1", "h1"]), "all")).toBeNull();
+  });
+
+  it("stays on the chosen level while it still earns something", () => {
+    expect(nextLevelToPlay(skillProgress(THIN, "integrity", ["e1"]), "hard")).toBe("hard");
+  });
+
+  it("moves to the first unearned level once the chosen one is earned", () => {
+    expect(nextLevelToPlay(skillProgress(THIN, "integrity", ["e1"]), "easy")).toBe("medium");
+    expect(nextLevelToPlay(skillProgress(THIN, "integrity", ["e1", "m1"]), "easy")).toBe("hard");
+  });
+});
+
+describe("estimateMinutes", () => {
+  it("is never under a minute and grows with the round", () => {
+    expect(estimateMinutes(1)).toBe(1);
+    expect(estimateMinutes(3)).toBe(2);
+    expect(estimateMinutes(10)).toBe(8);
+  });
+});
+
+import { asComplete, missionSize } from "../src/lib/campaign";
+
+describe("asComplete", () => {
+  it("shows every level the skill has as earned", () => {
+    const p = asComplete(skillProgress(THIN, "integrity", []));
+    expect(p.complete).toBe(true);
+    expect(p.earnedCount).toBe(3);
+    expect(p.levels.easy.earned && p.levels.medium.earned && p.levels.hard.earned).toBe(true);
+  });
+
+  it("does not invent levels the skill has no questions for", () => {
+    const p = asComplete(skillProgress([item("a", "easy")], "integrity", []));
+    expect(p.levels.hard.earned).toBe(false);
+    expect(p.earnedCount).toBe(1);
+  });
+});
+
+describe("missionSize", () => {
+  it("counts one level, or every level for a mixed mission", () => {
+    const p = skillProgress([...THIN, item("e2", "easy")], "integrity", []);
+    expect(missionSize(p, "easy")).toBe(2);
+    expect(missionSize(p, "hard")).toBe(1);
+    expect(missionSize(p, "all")).toBe(4);
+  });
+});

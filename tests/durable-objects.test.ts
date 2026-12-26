@@ -226,6 +226,22 @@ describe("GlobalDO", () => {
     expect(again.questions.every((q: any) => !!q.concept)).toBe(true);
   });
 
+  it("adds new built-in questions, once, to a bank saved before they existed", async () => {
+    const state = fakeState();
+    const g = new GlobalDO(state);
+    const old = CYBER_QUESTIONS.slice(0, 15);
+    await state.storage.put("questions", old);
+
+    const first: any = await (await g.fetch(req("questions:get"))).json();
+    expect(first.questions).toHaveLength(CYBER_QUESTIONS.length);
+
+    // An instructor removes one of the new questions: it stays removed.
+    expect((await g.fetch(req("questions:delete", { id: "20" }))).status).toBe(200);
+    const again: any = await (await g.fetch(req("questions:get"))).json();
+    expect(again.questions).toHaveLength(CYBER_QUESTIONS.length - 1);
+    expect(again.questions.some((q: any) => q.id === "20")).toBe(false);
+  });
+
   it("refuses a bank that isn't a list, and keeps the one it has", async () => {
     const g = new GlobalDO(fakeState());
     const res = await g.fetch(req("questions:set", { questions: "not-an-array" }));

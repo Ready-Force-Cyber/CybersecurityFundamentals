@@ -1,3 +1,5 @@
+import type { LevelSound } from "./difficulty-theme";
+
 class AudioController {
   private ctx: AudioContext | null = null;
   private enabled: boolean = true;
@@ -113,6 +115,55 @@ class AudioController {
     this.playTone(300, 'sine', 0.4, 0.05, 800);
     setTimeout(() => this.playTone(600, 'sine', 0.3, 0.05, 1200), 100);
     setTimeout(() => this.playComplexTone([800, 1600], 'sine', 0.6, 0.06), 200);
+  }
+
+  /**
+   * The level-change sound. Each level brings its own recipe (LEVEL_SOUNDS in
+   * difficulty-theme.ts), bigger as the difficulty goes up: a rising whoosh
+   * into the flash, then a chord, and on the harder levels a low thump, as
+   * the banner lands.
+   */
+  private levelShiftTimers: ReturnType<typeof setTimeout>[] = [];
+
+  playLevelShift(sound: LevelSound, brief = false) {
+    this.stopLevelShift();
+    const later = (ms: number, play: () => void) => {
+      this.levelShiftTimers.push(setTimeout(play, ms));
+    };
+    const { whoosh, swell, impact, chord, sparkle } = sound;
+
+    // The short version skips the build-up: the chord (and the thump, on the
+    // harder levels) lands straight away with the banner.
+    if (brief) {
+      later(110, () => {
+        if (impact) this.playTone(impact.from, 'sine', impact.duration * 0.7, impact.volume, impact.to);
+        this.playComplexTone(chord.notes, chord.type, Math.min(chord.duration, 0.6), chord.volume);
+      });
+      return;
+    }
+
+    this.playTone(whoosh.from, whoosh.type, whoosh.duration, whoosh.volume, whoosh.to);
+    if (swell) {
+      later(500, () => this.playComplexTone(swell.notes, swell.type, swell.duration, swell.volume, swell.filter));
+    }
+    later(950, () => {
+      if (impact) this.playTone(impact.from, 'sine', impact.duration, impact.volume, impact.to);
+      this.playComplexTone(chord.notes, chord.type, chord.duration, chord.volume);
+    });
+    if (chord.echo) {
+      later(1130, () =>
+        this.playComplexTone(chord.notes.map((n) => n * 2), chord.type, chord.duration * 0.6, chord.volume * 0.5),
+      );
+    }
+    sparkle.notes.forEach((note, i) => {
+      later(1650 + i * 90, () => this.playTone(note, 'sine', 0.35, sparkle.volume, note * 1.5));
+    });
+  }
+
+  /** Drop the parts of the level-change sound that have not played yet (the sequence was skipped). */
+  stopLevelShift() {
+    this.levelShiftTimers.forEach(clearTimeout);
+    this.levelShiftTimers = [];
   }
 
   playEnd() {

@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AnimatePresence, motion, useAnimate, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, stagger, useAnimate, useReducedMotion } from "motion/react";
 import type { LucideIcon } from "lucide-react";
 import {
   Activity,
   ArrowLeft,
+  Award,
   BookOpen,
   Briefcase,
   Check,
   ChevronRight,
   FileCheck,
   Flag,
+  GraduationCap,
   KeyRound,
   Lightbulb,
   Lock,
@@ -25,6 +27,17 @@ import {
   type SoloDifficulty,
 } from "../lib/questions";
 import { SKILL_INFO } from "../lib/skill-info";
+import { conceptStandardTags } from "../lib/standards";
+import {
+  SKILL_LEVELS,
+  estimateMinutes,
+  missionSize,
+  nextLevelToPlay,
+  type SkillLevel,
+  type SkillProgress,
+} from "../lib/campaign";
+import { EMPTY_STATS, type RoundScore, type StatsBook } from "../lib/skill-stats";
+import { DifficultyShift, useDifficultyShift } from "./DifficultyShift";
 
 export const CONCEPTS = [
   { id: "art_of_defending", name: "Art of Defending", icon: "🛡️" },
@@ -67,11 +80,9 @@ const DIFFICULTY_LABELS: Record<SoloDifficulty, string> = {
  * enough for 4.5:1 contrast with white.
  */
 interface LevelTheme {
-  tagline: string;
   button: string;
   hover: string;
   dot: string;
-  title: string;
   card: string;
   mapBorder: string;
   node: string;
@@ -80,7 +91,6 @@ interface LevelTheme {
   panelIcon: string;
   accent: string;
   cta: string;
-  flash: string;
   /** SVG colours (hex): the lane toward the next skill, open districts, the ground and its grid. */
   lane: string;
   blob: string;
@@ -90,11 +100,9 @@ interface LevelTheme {
 
 const THEMES: Record<SoloDifficulty, LevelTheme> = {
   all: {
-    tagline: "Every level, all mixed up",
     button: "bg-blue-600 text-white",
     hover: "hover:bg-blue-50 hover:text-blue-700",
     dot: "bg-blue-600",
-    title: "text-blue-600",
     card: "border-blue-200 shadow-blue-100/60",
     mapBorder: "border-blue-100",
     node: "bg-blue-600",
@@ -103,18 +111,15 @@ const THEMES: Record<SoloDifficulty, LevelTheme> = {
     panelIcon: "border-blue-100 text-blue-600",
     accent: "text-blue-700",
     cta: "bg-blue-600 hover:bg-blue-700 text-white",
-    flash: "bg-blue-600 text-white",
     lane: "#2563eb",
     blob: "#dbeafe",
     sky: "#eff6ff",
     grid: "#dbeafe",
   },
   easy: {
-    tagline: "Warm up with the basics",
     button: "bg-teal-700 text-white",
     hover: "hover:bg-teal-50 hover:text-teal-800",
     dot: "bg-teal-500",
-    title: "text-teal-600",
     card: "border-teal-200 shadow-teal-100/60",
     mapBorder: "border-teal-100",
     node: "bg-teal-600",
@@ -123,18 +128,15 @@ const THEMES: Record<SoloDifficulty, LevelTheme> = {
     panelIcon: "border-teal-100 text-teal-600",
     accent: "text-teal-700",
     cta: "bg-teal-700 hover:bg-teal-800 text-white",
-    flash: "bg-teal-700 text-white",
     lane: "#0d9488",
     blob: "#ccfbf1",
     sky: "#f0fdfa",
     grid: "#ccfbf1",
   },
   medium: {
-    tagline: "Time to level up",
     button: "bg-amber-700 text-white",
     hover: "hover:bg-amber-50 hover:text-amber-800",
     dot: "bg-amber-500",
-    title: "text-amber-600",
     card: "border-amber-200 shadow-amber-100/60",
     mapBorder: "border-amber-100",
     node: "bg-amber-600",
@@ -143,18 +145,15 @@ const THEMES: Record<SoloDifficulty, LevelTheme> = {
     panelIcon: "border-amber-200 text-amber-700",
     accent: "text-amber-700",
     cta: "bg-amber-700 hover:bg-amber-800 text-white",
-    flash: "bg-amber-700 text-white",
     lane: "#d97706",
     blob: "#fef3c7",
     sky: "#fffbeb",
     grid: "#fef3c7",
   },
   hard: {
-    tagline: "Expert territory",
     button: "bg-rose-600 text-white",
     hover: "hover:bg-rose-50 hover:text-rose-700",
     dot: "bg-rose-500",
-    title: "text-rose-600",
     card: "border-rose-200 shadow-rose-100/60",
     mapBorder: "border-rose-100",
     node: "bg-rose-600",
@@ -163,7 +162,6 @@ const THEMES: Record<SoloDifficulty, LevelTheme> = {
     panelIcon: "border-rose-100 text-rose-600",
     accent: "text-rose-700",
     cta: "bg-rose-600 hover:bg-rose-700 text-white",
-    flash: "bg-rose-600 text-white",
     lane: "#e11d48",
     blob: "#ffe4e6",
     sky: "#fff1f2",
@@ -179,8 +177,9 @@ const CHALLENGE_ID = "all_topics";
 // ---------------------------------------------------------------------------
 // Map layout. Spots are placed in the map's own units (its viewBox); the
 // buttons on top use the same numbers as percentages, so they line up with
-// the drawn path at any size. A wide map for tablets and computers, a tall
-// one for phones.
+// the drawn path at any size. A wide map for tablets and small laptops, a
+// tall one for phones, and a squarer one that sits beside the skill guide on
+// large screens.
 // ---------------------------------------------------------------------------
 
 type Point = { x: number; y: number };
@@ -190,6 +189,10 @@ interface MapLayout {
   start: Point;
   /** One spot per concept, in order, then the challenge trophy. */
   spots: Point[];
+  /** Size of the soft district drawn around each spot, in map units. */
+  blob: { rx: number; ry: number };
+  /** Whether there is room for the word "Start" under the flag. */
+  startLabel: boolean;
 }
 
 const WIDE: MapLayout = {
@@ -204,6 +207,25 @@ const WIDE: MapLayout = {
     { x: 815, y: 400 },
     { x: 900, y: 180 },
   ],
+  blob: { rx: 115, ry: 95 },
+  startLabel: true,
+};
+
+/** Beside the guide: the path climbs from the bottom-left to the trophy. */
+const SIDE: MapLayout = {
+  width: 600,
+  height: 640,
+  start: { x: 60, y: 600 },
+  spots: [
+    { x: 165, y: 520 },
+    { x: 430, y: 470 },
+    { x: 185, y: 345 },
+    { x: 435, y: 295 },
+    { x: 175, y: 165 },
+    { x: 440, y: 115 },
+  ],
+  blob: { rx: 110, ry: 80 },
+  startLabel: false,
 };
 
 const TALL: MapLayout = {
@@ -218,6 +240,8 @@ const TALL: MapLayout = {
     { x: 120, y: 830 },
     { x: 280, y: 960 },
   ],
+  blob: { rx: 120, ry: 85 },
+  startLabel: false,
 };
 
 /** A smooth curve from b to c, shaped by the points either side (Catmull-Rom). */
@@ -246,10 +270,38 @@ function useMinWidth(px: number): boolean {
 
 type SpotStatus = "complete" | "next" | "open" | "empty" | "locked";
 
+/** The colour of each level's mark, matching the difficulty buttons. */
+const LEVEL_DOT: Record<SkillLevel, string> = {
+  easy: "bg-teal-500",
+  medium: "bg-amber-500",
+  hard: "bg-rose-500",
+};
+
+const questionsText = (n: number) => `${n} question${n === 1 ? "" : "s"}`;
+const scoreText = (score: RoundScore) => `${score.correct} of ${score.total} right`;
+const dayText = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+const minutesText = (n: number) => {
+  const minutes = estimateMinutes(n);
+  return `about ${minutes} minute${minutes === 1 ? "" : "s"}`;
+};
+
 interface SoloMapProps {
   unlockedConcepts: string[];
   completedConcepts: string[];
-  onSelectConcept: (conceptId: string) => void;
+  /** Levels earned in each skill, keyed by concept id. */
+  progress: Record<string, SkillProgress>;
+  /** Best and latest missions, and questions to review, for each skill. */
+  stats: StatsBook;
+  /** The wording of each skill's questions to review, keyed by concept id. */
+  reviewQuestions: Record<string, { id: string; question: string }[]>;
+  /** Start a round of just the questions a learner still has to review. */
+  onPractiseReview: (conceptId: string) => void;
+  /** Clear everything saved for this learner on this device. */
+  onResetProgress: () => void;
+  /** Open the completion certificate (offered once every skill is complete). */
+  onCertificate: () => void;
+  /** Start a skill mission; `level` is given when it differs from `difficulty`. */
+  onSelectConcept: (conceptId: string, level?: SoloDifficulty) => void;
   onSelectAllTopics: () => void;
   onBack: () => void;
   difficulty: SoloDifficulty;
@@ -263,6 +315,12 @@ interface SoloMapProps {
 export function SoloMap({
   unlockedConcepts,
   completedConcepts,
+  progress,
+  stats,
+  reviewQuestions,
+  onPractiseReview,
+  onResetProgress,
+  onCertificate,
   onSelectConcept,
   onSelectAllTopics,
   onBack,
@@ -275,29 +333,71 @@ export function SoloMap({
   const levelLabel = DIFFICULTY_LABELS[difficulty];
   const theme = THEMES[difficulty];
 
-  // Changing the difficulty zooms the map out and back in, and flashes the
-  // new level's name, so the change is hard to miss.
+  // Changing the difficulty plays the full-screen level-change sequence (see
+  // DifficultyShift). Behind it the map re-skins to the new level's colour:
+  // the spots vanish under the flash, then pop back one after another as the
+  // banner lets go.
   const reduceMotion = useReducedMotion();
   const [mapScope, animateMap] = useAnimate<HTMLDivElement>();
-  const [flash, setFlash] = useState<SoloDifficulty | null>(null);
-  const shownDifficulty = useRef(difficulty);
-  useEffect(() => {
-    if (shownDifficulty.current === difficulty) return;
-    shownDifficulty.current = difficulty;
-    setFlash(difficulty);
+  const { shift, trigger: triggerShift } = useDifficultyShift();
+  const changeDifficulty = (level: SoloDifficulty) => {
+    if (level === difficulty) return;
+    const { brief } = triggerShift(level, availability[level] ?? 0);
+    onDifficultyChange(level);
     if (!reduceMotion && mapScope.current) {
-      animateMap(
-        mapScope.current,
-        { scale: [1, 0.84, 1.12, 1] },
-        { duration: 0.9, times: [0, 0.3, 0.68, 1], ease: "easeInOut" },
-      );
+      // The short version of the sequence gets a quicker pop to match.
+      const hideAt = brief ? 0.05 : 0.6;
+      const popAt = brief ? 0.3 : 1.5;
+      spotsAnimation.current = animateMap([
+        ["[data-spot]", { opacity: 0, scale: 0.3 }, { duration: 0.01, at: hideAt }],
+        [
+          "[data-spot]",
+          { opacity: 1, scale: [0.3, 1.18, 1] },
+          { duration: brief ? 0.35 : 0.5, ease: "easeOut", delay: stagger(brief ? 0.05 : 0.08), at: popAt },
+        ],
+      ]);
     }
-    const id = window.setTimeout(() => setFlash(null), 1200);
-    return () => window.clearTimeout(id);
-  }, [difficulty, reduceMotion, animateMap, mapScope]);
+  };
+  // When the sequence ends (or is skipped), the spots must be back in place.
+  const spotsAnimation = useRef<{ complete: () => void } | null>(null);
+  useEffect(() => {
+    if (shift === null) {
+      spotsAnimation.current?.complete();
+      spotsAnimation.current = null;
+    }
+  }, [shift]);
   const doneCount = CONCEPTS.filter((c) => completedConcepts.includes(c.id)).length;
+  const levelsEarned = CONCEPTS.reduce((sum, c) => sum + (progress[c.id]?.earnedCount ?? 0), 0);
+  const levelsTotal = CONCEPTS.reduce((sum, c) => sum + (progress[c.id]?.available ?? 0), 0);
+  // Anything a reset would clear: skills, levels, or a played mission.
+  const hasProgress =
+    doneCount > 0 ||
+    levelsEarned > 0 ||
+    unlockedConcepts.length > 1 ||
+    CONCEPTS.some((c) => (stats[c.id]?.attempts ?? 0) > 0 || (stats[c.id]?.toReview.length ?? 0) > 0);
+  const [confirmReset, setConfirmReset] = useState(false);
 
-  const layout = useMinWidth(768) ? WIDE : TALL;
+  // The mission a skill offers right now: the learner's chosen difficulty
+  // while that still earns something, otherwise the next level they have not
+  // earned. A finished skill replays at the chosen difficulty.
+  const missionOf = (conceptId: string): { level: SoloDifficulty; count: number } | null => {
+    const p = progress[conceptId];
+    if (!p) return null;
+    const level = p.complete ? difficulty : nextLevelToPlay(p, difficulty);
+    if (!level) return null;
+    const count = missionSize(p, level);
+    return count > 0 ? { level, count } : null;
+  };
+  const startMission = (conceptId: string) => {
+    const mission = missionOf(conceptId);
+    if (mission) onSelectConcept(conceptId, mission.level === difficulty ? undefined : mission.level);
+  };
+
+  // On a large screen the map sits beside the skill guide, so the learner can
+  // watch the marker move while reading about the skill.
+  const sideBySide = useMinWidth(1280);
+  const wide = useMinWidth(768);
+  const layout = sideBySide ? SIDE : wide ? WIDE : TALL;
   const pct = (p: Point) => ({
     left: `${(p.x / layout.width) * 100}%`,
     top: `${(p.y / layout.height) * 100}%`,
@@ -335,6 +435,8 @@ export function SoloMap({
 
   // Tapping a spot on the map shows its guide. On a phone the guide sits below
   // a tall map, so bring it into view; on a wide screen only if it is cut off.
+  // Side by side, the guide is already next to the map: only bring its top
+  // back if the learner has scrolled away from it.
   const pick = (id: string) => {
     select(id);
     requestAnimationFrame(() => {
@@ -343,7 +445,9 @@ export function SoloMap({
       const { top, bottom } = el.getBoundingClientRect();
       const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
       const behavior = reduce ? "auto" : "smooth";
-      if (layout === TALL) {
+      if (layout === SIDE) {
+        if (top < 0 || top > window.innerHeight * 0.6) el.scrollIntoView({ block: "start", behavior });
+      } else if (layout === TALL) {
         if (top > window.innerHeight * 0.5) el.scrollIntoView({ block: "start", behavior });
       } else if (bottom > window.innerHeight) {
         el.scrollIntoView({ block: "nearest", behavior });
@@ -434,7 +538,8 @@ export function SoloMap({
         : "";
 
   return (
-    <div className="flex-1 w-full max-w-4xl mx-auto flex flex-col gap-8 py-4 md:py-6">
+    <div className="flex-1 w-full max-w-4xl xl:max-w-none mx-auto flex flex-col gap-8 py-4 md:py-6">
+      <DifficultyShift shift={shift} />
       <button
         onClick={onBack}
         className="self-start inline-flex items-center gap-2 px-3 py-2 -ml-3 rounded-xl text-sm font-semibold text-slate-600 hover:text-slate-900 hover:bg-white transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
@@ -442,37 +547,157 @@ export function SoloMap({
         <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Back to home
       </button>
 
-      {/* Hero, matching the home page */}
-      <div className="text-center space-y-5 px-2">
-        <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-blue-100 text-blue-700 font-semibold text-xs tracking-widest uppercase">
-          <MapIcon className="w-3.5 h-3.5" aria-hidden="true" />
-          Solo Practice
-        </div>
-        <h1 className="text-4xl md:text-5xl font-extrabold tracking-tight text-slate-900">
-          Your Cyber <span className={cn("transition-colors duration-500", theme.title)}>Skills Map</span>
-        </h1>
-        <p className="text-slate-600 text-base md:text-lg max-w-2xl mx-auto leading-relaxed">
-          Follow the path through the five core skills. Each one you finish opens the road to the next.
-        </p>
-
-        <div className="max-w-xs mx-auto space-y-2 pt-1">
-          <div
-            className="h-2 rounded-full bg-slate-200 overflow-hidden"
-            role="progressbar"
-            aria-label="Skills complete"
-            aria-valuemin={0}
-            aria-valuemax={CONCEPTS.length}
-            aria-valuenow={doneCount}
-          >
-            <div
-              className="h-full rounded-full bg-emerald-500 transition-[width] duration-500"
-              style={{ width: `${(doneCount / CONCEPTS.length) * 100}%` }}
-            />
+      {/* Header: what this page is, and the learner's next step, on one screen */}
+      <div className="grid md:grid-cols-[minmax(0,1fr)_21rem] gap-5 md:gap-8 items-center px-1">
+        <div className="space-y-3 text-center md:text-left">
+          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-blue-100 text-blue-700 font-semibold text-xs tracking-widest uppercase">
+            <MapIcon className="w-3.5 h-3.5" aria-hidden="true" />
+            Solo Practice
           </div>
-          <p className="text-xs font-semibold text-slate-500">
-            {doneCount} of {CONCEPTS.length} skills complete
+          <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight text-slate-900">
+            {/* One colour at every level: in the Hard level's red it read as an error. */}
+            Your Cyber <span className="text-blue-600">Skills Map</span>
+          </h1>
+          <p className="text-slate-600 text-sm md:text-base leading-relaxed">
+            Follow the path through the five core skills. Earn all three levels of a skill to complete it
+            and open the road to the next.
           </p>
         </div>
+
+        {/* Next step */}
+        {(() => {
+          const next = nextIndex >= 0 ? CONCEPTS[nextIndex] : null;
+          const mission = next ? missionOf(next.id) : null;
+          const nextProgress = next ? progress[next.id] : null;
+          const NextIcon = next ? (CONCEPT_ICON_COMPONENTS[next.id] ?? ShieldCheck) : Trophy;
+          const started = (nextProgress?.earnedCount ?? 0) > 0;
+          const canPlay = next ? !!mission : allTopicsCount > 0;
+          const pathComplete = doneCount === CONCEPTS.length;
+          return (
+            <section
+              aria-labelledby="next-step-heading"
+              className={cn("rounded-2xl bg-white border-2 shadow-lg p-4 space-y-3 transition-colors duration-500", theme.card)}
+            >
+              <div className="flex items-center gap-3">
+                <div
+                  className={cn(
+                    "w-11 h-11 rounded-xl border flex items-center justify-center shrink-0",
+                    next ? cn("bg-white", theme.panelIcon) : "bg-slate-900 border-slate-900 text-amber-300",
+                  )}
+                >
+                  <NextIcon className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div className="min-w-0 text-left">
+                  <h2 id="next-step-heading" className="text-[11px] font-bold uppercase tracking-widest text-slate-500">
+                    {next ? (started ? "Keep going" : "Your next step") : "Path complete"}
+                  </h2>
+                  <p className="text-base font-extrabold text-slate-900 leading-tight truncate">
+                    {next ? next.name : "All five skills complete"}
+                  </p>
+                  <p className="text-xs font-semibold text-slate-500">
+                    {next
+                      ? mission
+                        ? `${DIFFICULTY_LABELS[mission.level]} · ${questionsText(mission.count)} · ${minutesText(mission.count)}`
+                        : "No questions for this skill yet"
+                      : allTopicsCount > 0
+                        ? `All Topics Challenge · ${questionsText(Math.min(allTopicsCount, 10))}`
+                        : `No ${levelLabel} questions yet`}
+                  </p>
+                </div>
+              </div>
+              <motion.button
+                whileHover={canPlay ? { scale: 1.02 } : {}}
+                whileTap={canPlay ? { scale: 0.98 } : {}}
+                onClick={() => (next ? startMission(next.id) : allTopicsCount > 0 && onSelectAllTopics())}
+                disabled={!canPlay}
+                data-testid="continue-button"
+                className={cn(
+                  "w-full px-5 py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-colors",
+                  "focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
+                  canPlay ? cn(theme.cta, "shadow-md") : "bg-slate-200 text-slate-500 cursor-not-allowed",
+                )}
+              >
+                {next ? (started ? "Continue" : "Start") : "Play the challenge"}
+                <ChevronRight className="w-5 h-5" aria-hidden="true" />
+              </motion.button>
+              {pathComplete && (
+                <motion.button
+                  whileHover={{ scale: 1.02 }}
+                  whileTap={{ scale: 0.98 }}
+                  onClick={onCertificate}
+                  data-testid="certificate-button"
+                  className="w-full px-5 py-3 rounded-xl font-bold flex items-center justify-center gap-2 bg-amber-400 hover:bg-amber-300 text-slate-900 shadow-md transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-amber-400/50"
+                >
+                  <Award className="w-5 h-5" aria-hidden="true" /> Get your certificate
+                </motion.button>
+              )}
+              <div className="space-y-1.5">
+                <div
+                  className="h-2 rounded-full bg-slate-200 overflow-hidden"
+                  role="progressbar"
+                  aria-label="Levels earned"
+                  aria-valuemin={0}
+                  aria-valuemax={levelsTotal}
+                  aria-valuenow={levelsEarned}
+                >
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-[width] duration-500"
+                    style={{ width: `${levelsTotal > 0 ? (levelsEarned / levelsTotal) * 100 : 0}%` }}
+                  />
+                </div>
+                <p className="text-xs font-semibold text-slate-500 text-left">
+                  {doneCount} of {CONCEPTS.length} skills complete · {levelsEarned} of {levelsTotal} levels earned
+                </p>
+              </div>
+
+              {/* Where progress lives, and how to clear it */}
+              <div data-testid="saved-note" className="pt-2.5 border-t border-slate-100 text-left">
+                {confirmReset ? (
+                  <div role="alertdialog" aria-labelledby="reset-question" className="space-y-2">
+                    <p id="reset-question" className="text-xs font-semibold text-slate-700 leading-relaxed">
+                      Reset your progress? This clears your skills, levels, scores and review list on this device.
+                      It cannot be undone.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => {
+                          setConfirmReset(false);
+                          onResetProgress();
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                      >
+                        Yes, reset
+                      </button>
+                      <button
+                        ref={(el) => el?.focus({ preventScroll: true })}
+                        onClick={() => setConfirmReset(false)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+                      >
+                        Keep my progress
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Your progress is saved in this browser, on this device only. It will not follow you to another
+                    device or browser.
+                    {hasProgress && (
+                      <>
+                        {" "}
+                        <button
+                          onClick={() => setConfirmReset(true)}
+                          className="font-semibold text-slate-600 underline underline-offset-2 hover:text-rose-700 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+                        >
+                          Reset my progress
+                        </button>
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+            </section>
+          );
+        })()}
       </div>
 
       {/* Difficulty selector */}
@@ -483,7 +708,7 @@ export function SoloMap({
         <div
           role="group"
           aria-labelledby="difficulty-label"
-          className="inline-flex flex-wrap justify-center gap-1 p-1.5 bg-white border border-slate-200 rounded-2xl shadow-sm"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1.5 bg-white border border-slate-200 rounded-2xl shadow-sm"
         >
           {SOLO_DIFFICULTIES.map((level) => {
             const count = availability[level] ?? 0;
@@ -492,12 +717,11 @@ export function SoloMap({
             return (
               <button
                 key={level}
-                onClick={() => !disabled && onDifficultyChange(level)}
+                onClick={() => !disabled && changeDifficulty(level)}
                 disabled={disabled}
                 aria-pressed={isSelected}
-                title={disabled ? "No questions at this level yet" : `${count} questions available`}
                 className={cn(
-                  "px-4 py-2 rounded-xl text-sm font-bold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40",
+                  "px-4 py-2 rounded-xl text-sm font-bold leading-tight transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40",
                   isSelected
                     ? cn(THEMES[level].button, "shadow-sm")
                     : disabled
@@ -513,21 +737,32 @@ export function SoloMap({
                   aria-hidden="true"
                 />
                 {DIFFICULTY_LABELS[level]}
-                <span className={cn("ml-1.5 font-mono text-[11px]", isSelected ? "text-white/75" : "text-slate-400")}>
-                  {count}
+                <span className={cn("block text-[11px] font-semibold", isSelected ? "text-white/80" : disabled ? "text-slate-300" : "text-slate-500")}>
+                  {disabled ? "No questions yet" : questionsText(count)}
                 </span>
               </button>
             );
           })}
         </div>
+        <p className="text-xs text-slate-500 text-center px-4">
+          {difficulty === "all"
+            ? "Mixed plays every level of a skill in one mission."
+            : `${levelLabel} plays only the ${levelLabel.toLowerCase()} questions. Each skill has three levels to earn.`}
+        </p>
       </div>
 
       {/* The map */}
       <section
         aria-labelledby="map-heading"
-        className={cn("relative bg-white border-2 rounded-3xl shadow-xl p-4 sm:p-6 space-y-5 transition-colors duration-500", theme.card)}
+        className={cn(
+          "relative bg-white border-2 rounded-3xl shadow-xl p-4 sm:p-6 transition-colors duration-500",
+          "flex flex-col gap-5 xl:grid xl:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] xl:gap-7 xl:items-start",
+          theme.card,
+        )}
       >
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 px-1">
+        {/* The map column stays in view while the guide beside it scrolls */}
+        <div data-testid="map-column" className="space-y-5 xl:sticky xl:top-4">
+        <div className="flex flex-col sm:flex-row xl:flex-col 2xl:flex-row sm:items-end xl:items-start 2xl:items-end justify-between gap-3 px-1">
           <div>
             <h2 id="map-heading" className="text-xl font-bold text-slate-900 tracking-tight">
               Skills map
@@ -542,6 +777,14 @@ export function SoloMap({
             <li className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-full bg-emerald-500" />Complete</li>
             <li className="flex items-center gap-1.5"><span className={cn("w-3 h-3 rounded-full transition-colors duration-500", theme.node)} />Open</li>
             <li className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-full bg-slate-300" />Locked</li>
+            <li className="flex items-center gap-1.5">
+              <span className="inline-flex gap-0.5" aria-hidden="true">
+                <span className="w-2 h-2 rounded-full bg-teal-500" />
+                <span className="w-2 h-2 rounded-full bg-amber-500" />
+                <span className="w-2 h-2 rounded-full bg-slate-300" />
+              </span>
+              Levels earned
+            </li>
           </ul>
         </div>
 
@@ -550,7 +793,7 @@ export function SoloMap({
           style={{ aspectRatio: `${layout.width} / ${layout.height}`, backgroundColor: theme.sky, transition: "background-color 0.45s ease" }}
           onKeyDown={onArrowKeys(spotRefs)}
         >
-          {/* Everything on the map zooms together when the difficulty changes */}
+          {/* The map's spots are animated together when the difficulty changes */}
           <div ref={mapScope} className="absolute inset-0">
           {/* Terrain and roads (decorative; the buttons carry the meaning) */}
           <svg
@@ -577,8 +820,8 @@ export function SoloMap({
                 key={`blob-${i}`}
                 cx={p.x}
                 cy={p.y}
-                rx={layout === WIDE ? 115 : 120}
-                ry={layout === WIDE ? 95 : 85}
+                rx={layout.blob.rx}
+                ry={layout.blob.ry}
                 fill={i < CONCEPTS.length ? blobFill[statusOf(i)] : blobFill.challenge}
                 opacity={0.75}
               />
@@ -641,7 +884,7 @@ export function SoloMap({
             <div className="w-9 h-9 rounded-full bg-white border-2 border-slate-200 text-slate-500 flex items-center justify-center shadow-sm">
               <Flag className="w-4 h-4" />
             </div>
-            {layout === WIDE && (
+            {layout.startLabel && (
               <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Start</span>
             )}
           </div>
@@ -651,6 +894,7 @@ export function SoloMap({
             const status = statusOf(i);
             const Icon = CONCEPT_ICON_COMPONENTS[concept.id] ?? ShieldCheck;
             const isSelected = selected === concept.id;
+            const spotProgress = progress[concept.id];
             const statusText = {
               complete: "complete",
               next: "up next",
@@ -663,8 +907,13 @@ export function SoloMap({
                 key={concept.id}
                 ref={(el) => { spotRefs.current[i] = el; }}
                 onClick={() => pick(concept.id)}
+                data-spot
                 aria-pressed={isSelected}
-                aria-label={`Skill ${i + 1}: ${concept.name}, ${statusText}`}
+                aria-label={`Skill ${i + 1}: ${concept.name}, ${statusText}${
+                  status !== "locked" && spotProgress && spotProgress.available > 0
+                    ? `, ${spotProgress.earnedCount} of ${spotProgress.available} levels earned`
+                    : ""
+                }`}
                 className="absolute -translate-x-1/2 -translate-y-1/2 group rounded-full focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/60"
                 style={pct(layout.spots[i])}
               >
@@ -707,6 +956,19 @@ export function SoloMap({
                   aria-hidden="true"
                 >
                   {concept.name}
+                  {status !== "locked" && spotProgress && spotProgress.available > 0 && (
+                    <span className="inline-flex gap-0.5 ml-1.5 align-middle -mt-0.5" data-testid="level-pips">
+                      {SKILL_LEVELS.filter((level) => spotProgress.levels[level].total > 0).map((level) => (
+                        <span
+                          key={level}
+                          className={cn(
+                            "w-2 h-2 rounded-full",
+                            spotProgress.levels[level].earned ? LEVEL_DOT[level] : isSelected ? "bg-white/25" : "bg-slate-300",
+                          )}
+                        />
+                      ))}
+                    </span>
+                  )}
                 </span>
 
                 {/* "You are here" marker walks to the next skill */}
@@ -733,6 +995,7 @@ export function SoloMap({
           <button
             ref={(el) => { spotRefs.current[CONCEPTS.length] = el; }}
             onClick={() => pick(CHALLENGE_ID)}
+            data-spot
             aria-pressed={selected === CHALLENGE_ID}
             aria-label={`All Topics Challenge, ${allTopicsCount > 0 ? "open any time" : `no ${levelLabel} questions yet`}`}
             className="absolute -translate-x-1/2 -translate-y-1/2 rounded-2xl focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/60"
@@ -762,31 +1025,11 @@ export function SoloMap({
           </button>
           </div>
 
-          {/* The new level's name, flashed over the map */}
-          <AnimatePresence>
-            {flash && (
-              <motion.div
-                key={flash}
-                initial={{ opacity: 0, scale: 0.6 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 1.25 }}
-                transition={{ duration: 0.3, ease: "easeOut" }}
-                className="absolute inset-0 flex items-center justify-center pointer-events-none"
-                aria-hidden="true"
-              >
-                <div className={cn("px-6 py-3 rounded-2xl shadow-2xl text-center", THEMES[flash].flash)}>
-                  <p className="text-2xl sm:text-3xl font-extrabold uppercase tracking-widest">
-                    {DIFFICULTY_LABELS[flash]}
-                  </p>
-                  <p className="text-xs sm:text-sm font-semibold opacity-90">{THEMES[flash].tagline}</p>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+        </div>
         </div>
 
         {/* Skill guide: jump between skills, read what each is about, start its mission */}
-        <div ref={detailsRef} className="space-y-3 scroll-mt-4">
+        <div ref={detailsRef} data-testid="guide-column" className="space-y-3 scroll-mt-4 min-w-0">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-1 px-1 pt-1">
             <h2 id="guide-heading" className="text-xl font-bold text-slate-900 tracking-tight">
               Skill guide
@@ -799,7 +1042,7 @@ export function SoloMap({
             role="group"
             aria-labelledby="guide-heading"
             onKeyDown={onArrowKeys(tabRefs)}
-            className="grid grid-cols-6 gap-1 p-1.5 rounded-2xl bg-slate-100 border border-slate-200"
+            className="grid grid-cols-3 sm:grid-cols-6 auto-rows-fr gap-1 p-1.5 rounded-2xl bg-slate-100 border border-slate-200"
           >
             {spotIds.map((id, i) => {
               const isChallenge = id === CHALLENGE_ID;
@@ -854,7 +1097,8 @@ export function SoloMap({
                         </span>
                       )}
                     </span>
-                    <span className="hidden md:block text-xs font-bold leading-tight text-center">{name}</span>
+                    {/* The name shows at every size: an icon alone leaves a learner guessing */}
+                    <span data-testid="tab-name" className="block text-[11px] md:text-xs font-bold leading-tight text-center">{name}</span>
                   </span>
                 </button>
               );
@@ -888,7 +1132,7 @@ export function SoloMap({
                       <h3 className="text-2xl font-extrabold tracking-tight">All Topics Challenge</h3>
                       <p className="text-sm text-slate-300 leading-relaxed">
                         {allTopicsCount > 0
-                          ? `Test yourself across all five skills: ${allTopicsCount} questions at ${levelLabel}.`
+                          ? `Test yourself across all five skills: ${questionsText(Math.min(allTopicsCount, 10))} at ${levelLabel}, ${minutesText(Math.min(allTopicsCount, 10))}.`
                           : `No ${levelLabel} questions yet. Try another difficulty.`}
                       </p>
                     </motion.div>
@@ -926,7 +1170,9 @@ export function SoloMap({
                             <CoverIcon className={cn("w-4 h-4 shrink-0", done ? "text-emerald-300" : "text-blue-300")} aria-hidden="true" />
                             <span className="text-sm font-semibold leading-tight flex-1">{c.name}</span>
                             <span className={cn("text-xs font-semibold", done ? "text-emerald-300" : "text-slate-400")}>
-                              {done ? "Mission complete" : "Mission to do"}
+                              {done
+                                ? "Skill complete"
+                                : `${progress[c.id]?.earnedCount ?? 0} of ${progress[c.id]?.available ?? 0} levels`}
                             </span>
                           </li>
                         );
@@ -943,10 +1189,15 @@ export function SoloMap({
                 (() => {
                   const concept = CONCEPTS[selectedIndex];
                   const info = SKILL_INFO[concept.id];
+                  const aligned = conceptStandardTags(concept.id);
                   const status = statusOf(selectedIndex);
                   const Icon = CONCEPT_ICON_COMPONENTS[concept.id] ?? ShieldCheck;
-                  const count = conceptCounts[concept.id] ?? 0;
-                  const canStart = status !== "locked" && status !== "empty";
+                  const skill = progress[concept.id];
+                  const record = stats[concept.id] ?? EMPTY_STATS;
+                  const review = reviewQuestions[concept.id] ?? [];
+                  const mission = missionOf(concept.id);
+                  const canStart = status !== "locked" && !!mission;
+                  const otherLevel = !!mission && mission.level !== difficulty;
                   const previous = CONCEPTS[selectedIndex - 1];
                   const accent =
                     status === "complete" ? "text-emerald-700" : status === "next" || status === "open" ? theme.accent : "text-slate-600";
@@ -987,17 +1238,17 @@ export function SoloMap({
                           <p className="text-sm text-slate-600 leading-relaxed">{CONCEPT_BLURBS[concept.id]}</p>
                           <p className="text-xs font-semibold text-slate-500 pt-1">
                             {status === "locked"
-                              ? `Finish ${previous?.name ?? "the skill before"} to open this one.`
-                              : status === "empty"
+                              ? `Complete ${previous?.name ?? "the skill before"} to open this one.`
+                              : !mission
                                 ? `No ${levelLabel} questions yet. Try another difficulty.`
-                                : `${count} question${count === 1 ? "" : "s"} at ${levelLabel}`}
+                                : `${status === "complete" ? "Play again" : "Next mission"}: ${DIFFICULTY_LABELS[mission.level]} · ${questionsText(mission.count)} · ${minutesText(mission.count)}`}
                           </p>
                         </motion.div>
                         <motion.button
                           variants={itemVariants}
                           whileHover={canStart ? { scale: 1.02 } : {}}
                           whileTap={canStart ? { scale: 0.98 } : {}}
-                          onClick={() => canStart && onSelectConcept(concept.id)}
+                          onClick={() => canStart && startMission(concept.id)}
                           disabled={!canStart}
                           className={cn(
                             "shrink-0 px-6 py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2 transition-colors",
@@ -1019,11 +1270,120 @@ export function SoloMap({
                             </>
                           ) : (
                             <>
-                              Start mission <ChevronRight className="w-5 h-5" aria-hidden="true" />
+                              {otherLevel && mission
+                                ? `Play ${DIFFICULTY_LABELS[mission.level]} level`
+                                : (skill?.earnedCount ?? 0) > 0
+                                  ? "Continue mission"
+                                  : "Start mission"}{" "}
+                              <ChevronRight className="w-5 h-5" aria-hidden="true" />
                             </>
                           )}
                         </motion.button>
                       </div>
+
+                      {/* Levels: what "complete" takes, and how far along the learner is */}
+                      {status !== "locked" && skill && skill.available > 0 && (
+                        <motion.div
+                          variants={itemVariants}
+                          data-testid="skill-levels"
+                          className="rounded-xl bg-white border border-slate-200/70 px-4 py-3.5 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                            <p className="text-xs font-bold uppercase tracking-widest text-slate-500">Your progress</p>
+                            <p className="text-xs font-semibold text-slate-500">
+                              {skill.complete
+                                ? "Every level earned"
+                                : `${skill.earnedCount} of ${skill.available} earned`}
+                            </p>
+                          </div>
+                          <ul className="grid grid-cols-3 gap-2">
+                            {SKILL_LEVELS.map((level) => {
+                              const l = skill.levels[level];
+                              return (
+                                <li
+                                  key={level}
+                                  className={cn(
+                                    "rounded-lg border px-2.5 py-2 text-center sm:text-left",
+                                    l.earned ? "bg-emerald-50 border-emerald-200" : "bg-slate-50 border-slate-200",
+                                  )}
+                                >
+                                  <p className="flex items-center justify-center sm:justify-start gap-1.5 text-sm font-bold text-slate-900">
+                                    {l.earned ? (
+                                      <Check className="w-4 h-4 text-emerald-600 shrink-0" strokeWidth={3} aria-hidden="true" />
+                                    ) : (
+                                      <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", l.total > 0 ? LEVEL_DOT[level] : "bg-slate-300")} aria-hidden="true" />
+                                    )}
+                                    {DIFFICULTY_LABELS[level]}
+                                  </p>
+                                  <p className={cn("text-xs font-semibold", l.earned ? "text-emerald-700" : "text-slate-500")}>
+                                    {l.earned ? "Earned" : l.total === 0 ? "No questions yet" : `${l.mastered} of ${l.needed} right`}
+                                  </p>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                          <p className="text-xs text-slate-500 leading-relaxed">
+                            Answer a level's questions correctly to earn it. Earn every level to complete the skill
+                            {selectedIndex < CONCEPTS.length - 1 ? ` and open ${CONCEPTS[selectedIndex + 1].name}.` : "."}
+                          </p>
+
+                          {/* How the missions went */}
+                          {record.attempts > 0 && record.last && record.best ? (
+                            <dl data-testid="skill-scores" className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-100">
+                              <div className="pt-2.5">
+                                <dt className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Last mission</dt>
+                                <dd className="text-sm font-bold text-slate-900">{scoreText(record.last)}</dd>
+                                <dd className="text-xs text-slate-500">{dayText(record.last.at)}</dd>
+                              </div>
+                              <div className="pt-2.5">
+                                <dt className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Best mission</dt>
+                                <dd className="text-sm font-bold text-slate-900">{scoreText(record.best)}</dd>
+                                <dd className="text-xs text-slate-500">{dayText(record.best.at)}</dd>
+                              </div>
+                              <div className="pt-2.5">
+                                <dt className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Missions played</dt>
+                                <dd className="text-sm font-bold text-slate-900">{record.attempts}</dd>
+                              </div>
+                            </dl>
+                          ) : (
+                            <p className="text-xs text-slate-500 pt-2.5 border-t border-slate-100">
+                              Your scores will show here after your first mission.
+                            </p>
+                          )}
+
+                          {/* What to go back over */}
+                          {review.length > 0 ? (
+                            <div data-testid="skill-review" className="rounded-lg bg-amber-50 border border-amber-200 p-3 space-y-2">
+                              <p className="text-sm font-bold text-amber-900">
+                                {review.length === 1 ? "1 question to review" : `${review.length} questions to review`}
+                              </p>
+                              <ul className="space-y-1.5">
+                                {review.slice(0, 3).map((q) => (
+                                  <li key={q.id} className="flex gap-2 text-sm text-slate-700 leading-snug">
+                                    <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" aria-hidden="true" />
+                                    <span className="line-clamp-2">{q.question}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                              {review.length > 3 && (
+                                <p className="text-xs font-semibold text-amber-900">and {review.length - 3} more</p>
+                              )}
+                              <button
+                                onClick={() => onPractiseReview(concept.id)}
+                                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-900 text-sm font-bold transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-amber-400/50"
+                              >
+                                <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                                {review.length === 1 ? "Practice this question" : `Practice these ${review.length} questions`}
+                              </button>
+                            </div>
+                          ) : record.attempts > 0 ? (
+                            <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+                              <Check className="w-3.5 h-3.5" strokeWidth={3} aria-hidden="true" />
+                              Nothing to review. No missed questions are waiting.
+                            </p>
+                          ) : null}
+                        </motion.div>
+                      )}
 
                       {info && (
                         <>
@@ -1035,7 +1395,7 @@ export function SoloMap({
                           <div className="grid md:grid-cols-3 gap-3">
                             <motion.div variants={itemVariants} className="rounded-xl bg-white border border-slate-200/70 p-4 space-y-3">
                               <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                                <Target className={cn("w-4 h-4", accent)} aria-hidden="true" /> You'll practise
+                                <Target className={cn("w-4 h-4", accent)} aria-hidden="true" /> You'll practice
                               </h4>
                               <ul className="space-y-2">
                                 {info.practise.map((line) => (
@@ -1079,6 +1439,48 @@ export function SoloMap({
                               </span>
                             ))}
                           </motion.div>
+
+                          {/* Standards alignment: for instructors and funders as much as learners */}
+                          {aligned.length > 0 && (
+                            <motion.div variants={itemVariants} data-testid="skill-standards" className="space-y-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h4 className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-slate-500 mr-1">
+                                  <GraduationCap className="w-3.5 h-3.5" aria-hidden="true" /> Aligned to
+                                </h4>
+                                {aligned.map((tag) => (
+                                  <span
+                                    key={tag.label}
+                                    title={tag.title}
+                                    className={cn(
+                                      "px-2.5 py-1 rounded-lg border text-xs font-semibold",
+                                      tag.anchor === "student"
+                                        ? "bg-sky-50 border-sky-200 text-sky-800"
+                                        : "bg-white border-slate-200 text-slate-700",
+                                    )}
+                                  >
+                                    {tag.label}
+                                  </span>
+                                ))}
+                              </div>
+                              {/* A tooltip never shows on a phone, so the meanings are also a tap away */}
+                              <details className="group text-xs text-slate-600">
+                                <summary className="inline-flex cursor-pointer items-center gap-1 rounded font-semibold text-slate-600 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50">
+                                  <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+                                  What these standards mean
+                                </summary>
+                                <ul className="mt-2 space-y-1 pl-4 list-disc leading-relaxed">
+                                  {aligned.map((tag) => (
+                                    <li key={tag.label}>{tag.title}</li>
+                                  ))}
+                                </ul>
+                                <p className="mt-2 leading-relaxed text-slate-500">
+                                  CSTA and ISTE are student-learning standards. NICE is the U.S. cybersecurity workforce
+                                  framework. Alignment is at the category level, and the short descriptions are summaries,
+                                  not the official wording.
+                                </p>
+                              </details>
+                            </motion.div>
+                          )}
                         </>
                       )}
                     </motion.div>

@@ -44,14 +44,20 @@ import {
 } from "./lib/questions";
 import { studentsToCsv, csvFilename } from "./lib/csv";
 import {
-  hasPassedConcept,
   getMissedQuestions,
   nextConceptId,
-  CAMPAIGN_PASS_THRESHOLD,
+  skillProgress,
+  asComplete,
+  correctQuestionIds,
+  SKILL_LEVELS,
 } from "./lib/campaign";
+import { parseStatsBook, recordRound, type StatsBook } from "./lib/skill-stats";
+import { seededRng } from "./lib/quiz";
 import { learnerStandardTags, standardsCoverage } from "./lib/standards";
 import { MAX_DISPLAY_NAME, looksLikeFullName } from "./lib/display-name";
 import { SoloMap, CONCEPTS } from "./components/SoloMap";
+import { DifficultyShift, useDifficultyShift } from "./components/DifficultyShift";
+import { Certificate } from "./components/Certificate";
 import { QuestionBankAdmin } from "./components/QuestionBankAdmin";
 import { HomeHero } from "./components/HomeHero";
 import { InstructorSignIn } from "./components/InstructorSignIn";
@@ -152,6 +158,8 @@ export default function App() {
   const [adminTab, setAdminTab] = useState<ConsoleTab>("host");
   // The instructor's session setup and preferences, remembered in this browser.
   const [prefs, setPrefs] = useState<InstructorPrefs>(loadPrefs);
+  // The level-change sequence, played when the instructor picks a new difficulty.
+  const { shift: difficultyShift, trigger: triggerDifficultyShift } = useDifficultyShift();
   const updatePrefs = (patch: Partial<InstructorPrefs>) =>
     setPrefs((current) => {
       const next = { ...current, ...patch };
@@ -202,7 +210,38 @@ export default function App() {
     const saved = localStorage.getItem("rfc_completed_concepts");
     return saved ? JSON.parse(saved) : [];
   });
+  // Questions the learner has answered correctly in a skill mission. A skill's
+  // levels are earned from these (see skillProgress), so progress survives
+  // across rounds, retries and difficulty choices.
+  const [masteredQuestions, setMasteredQuestions] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("rfc_mastered_questions") ?? "[]");
+      return Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  // How the learner has done on each skill: best and latest missions, and the
+  // questions they still need to review.
+  const [skillStats, setSkillStats] = useState<StatsBook>(() => {
+    try {
+      return parseStatsBook(JSON.parse(localStorage.getItem("rfc_skill_stats") ?? "{}"));
+    } catch {
+      return {};
+    }
+  });
+  // When the learner finished the whole path (the date on their certificate).
+  const [pathCompletedAt, setPathCompletedAt] = useState<number | null>(() => {
+    const saved = Number(localStorage.getItem("rfc_path_completed_at"));
+    return Number.isFinite(saved) && saved > 0 ? saved : null;
+  });
+  const [showCertificate, setShowCertificate] = useState(false);
+  // Changes for each all-topics round, so each one draws different questions.
+  const [roundSeed, setRoundSeed] = useState(0);
   const [activeCampaignConcept, setActiveCampaignConcept] = useState<string | null>(null);
+  // The level a mission was started at when that differs from the learner's
+  // chosen difficulty (the map offers the next level they have not earned).
+  const [missionLevel, setMissionLevel] = useState<SoloDifficulty | null>(null);
   // When set, the next round replays only these (previously missed) questions.
   const [retryQuestions, setRetryQuestions] = useState<Question[] | null>(null);
   // Solo practice settings, independent of the hosted-session difficulty.
@@ -213,7 +252,18 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("rfc_unlocked_concepts", JSON.stringify(unlockedConcepts));
     localStorage.setItem("rfc_completed_concepts", JSON.stringify(completedConcepts));
-  }, [unlockedConcepts, completedConcepts]);
+    localStorage.setItem("rfc_mastered_questions", JSON.stringify(masteredQuestions));
+    localStorage.setItem("rfc_skill_stats", JSON.stringify(skillStats));
+  }, [unlockedConcepts, completedConcepts, masteredQuestions, skillStats]);
+
+  // The day the last skill is completed goes on the certificate.
+  useEffect(() => {
+    if (pathCompletedAt !== null) return;
+    if (!CONCEPTS.every((c) => completedConcepts.includes(c.id))) return;
+    const now = Date.now();
+    setPathCompletedAt(now);
+    localStorage.setItem("rfc_path_completed_at", String(now));
+  }, [completedConcepts, pathCompletedAt]);
 
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const [difficultyFilter, setDifficultyFilter] = useState<
@@ -252,8 +302,9 @@ export default function App() {
     ) {
       const soloQuestions = selectSoloQuestions(bankQuestions, {
         conceptId: soloAllTopics ? null : activeCampaignConcept,
-        difficulty: soloDifficulty,
+        difficulty: soloAllTopics ? soloDifficulty : (missionLevel ?? soloDifficulty),
         limit: soloAllTopics ? 10 : undefined,
+        rng: soloAllTopics ? seededRng(`all-topics-${roundSeed}`) : undefined,
       });
       if (soloQuestions.length > 0) return soloQuestions;
     }
@@ -302,6 +353,8 @@ export default function App() {
     retryQuestions,
     soloAllTopics,
     soloDifficulty,
+    missionLevel,
+    roundSeed,
   ]);
 
   // In a live quiz the server decides the question; otherwise it comes from
@@ -955,8 +1008,9 @@ export default function App() {
     void loadLiveQuestion();
   };
 
-  const handleStartCampaignConcept = (conceptId: string) => {
+  const handleStartCampaignConcept = (conceptId: string, level?: SoloDifficulty) => {
     setActiveCampaignConcept(conceptId);
+    setMissionLevel(level && level !== soloDifficulty ? level : null);
     setSoloAllTopics(false);
     setRetryQuestions(null); // a fresh attempt plays the full concept
     setInLiveQuiz(false);
@@ -977,6 +1031,8 @@ export default function App() {
    */
   const handleStartAllTopics = () => {
     setActiveCampaignConcept(null);
+    setMissionLevel(null);
+    setRoundSeed((seed) => seed + 1);
     setSoloAllTopics(true);
     setRetryQuestions(null);
     setInLiveQuiz(false);
@@ -988,6 +1044,37 @@ export default function App() {
     setGameHistory([]);
     resetQuestionState();
     audio.playStart();
+  };
+
+  /** From the map: practise the questions a learner still has to review in a skill. */
+  const handlePractiseReview = (conceptId: string) => {
+    const ids = new Set(skillStats[conceptId]?.toReview ?? []);
+    const questions = bankQuestions.filter((q) => q.concept === conceptId && ids.has(q.id));
+    if (questions.length === 0) return;
+    setActiveCampaignConcept(conceptId);
+    setMissionLevel(null);
+    setSoloAllTopics(false);
+    setRetryQuestions(questions);
+    setInLiveQuiz(false);
+    setAnswerError(null);
+    setGameState("playing");
+    setConfirmExit(false);
+    setCurrentQuestionIndex(0);
+    setScore(0);
+    setGameHistory([]);
+    resetQuestionState();
+    audio.playStart();
+  };
+
+  /** Clear everything solo practice has saved for this learner on this device. */
+  const handleResetProgress = () => {
+    setUnlockedConcepts(["art_of_defending"]);
+    setCompletedConcepts([]);
+    setMasteredQuestions([]);
+    setSkillStats({});
+    setPathCompletedAt(null);
+    localStorage.removeItem("rfc_path_completed_at");
+    setShowCertificate(false);
   };
 
   /** Replay only the questions missed in the attempt just finished. */
@@ -1018,6 +1105,7 @@ export default function App() {
     const wasCampaign = !!activeCampaignConcept;
     setConfirmExit(false);
     setActiveCampaignConcept(null);
+    setMissionLevel(null);
     setSoloAllTopics(false);
     setRetryQuestions(null);
     setInLiveQuiz(false);
@@ -1200,17 +1288,45 @@ export default function App() {
     return badges;
   };
 
+  // Skill progress, level by level. A skill completed under the old rule
+  // (one passed round) stays complete.
+  const progressFor = (conceptId: string, mastered: Iterable<string>) => {
+    const progress = skillProgress(bankQuestions, conceptId, mastered);
+    return completedConcepts.includes(conceptId) && !progress.complete ? asComplete(progress) : progress;
+  };
+  // On the results screen, count this round's right answers straight away
+  // rather than waiting for the effect below to save them.
+  const roundMastered =
+    gameState === "results" && activeCampaignConcept
+      ? [...masteredQuestions, ...correctQuestionIds(gameHistory)]
+      : masteredQuestions;
+  const campaignProgress = activeCampaignConcept ? progressFor(activeCampaignConcept, roundMastered) : null;
+  const campaignMissed = activeCampaignConcept ? getMissedQuestions(gameHistory) : [];
+
+  // End of a skill mission: remember what the learner got right. The skill is
+  // complete, and the next one opens, once every level of it is earned.
+  // The round's score is recorded once, even if this effect runs again.
+  const recordedRound = useRef<unknown>(null);
   useEffect(() => {
-    if (gameState === "results" && activeCampaignConcept) {
-      if (hasPassedConcept(accuracy)) {
-        setCompletedConcepts(prev => Array.from(new Set([...prev, activeCampaignConcept])));
-        const next = nextConceptId(CONCEPTS, activeCampaignConcept);
-        if (next) {
-          setUnlockedConcepts(prev => Array.from(new Set([...prev, next])));
-        }
+    if (gameState !== "results" || !activeCampaignConcept) return;
+    if (recordedRound.current !== gameHistory) {
+      recordedRound.current = gameHistory;
+      const retry = !!retryQuestions;
+      setSkillStats((book) => recordRound(book, activeCampaignConcept, gameHistory, { retry, at: Date.now() }));
+    }
+    const earnedNow = correctQuestionIds(gameHistory);
+    const mastered = new Set([...masteredQuestions, ...earnedNow]);
+    if (mastered.size !== masteredQuestions.length) setMasteredQuestions([...mastered]);
+    if (skillProgress(bankQuestions, activeCampaignConcept, mastered).complete) {
+      setCompletedConcepts(prev => Array.from(new Set([...prev, activeCampaignConcept])));
+      const next = nextConceptId(CONCEPTS, activeCampaignConcept);
+      if (next) {
+        setUnlockedConcepts(prev => Array.from(new Set([...prev, next])));
       }
     }
-  }, [gameState, accuracy, activeCampaignConcept]);
+    // Runs once per finished round; the saved list it updates is read, not watched.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gameState, gameHistory, activeCampaignConcept, bankQuestions]);
 
   return (
     // reducedMotion="user" makes every motion component below respect the OS
@@ -1223,13 +1339,28 @@ export default function App() {
         // so it opts out of the light chrome the other host screens use.
         (gameState === "login" || gameState === "lobby" || gameState === "admin_dashboard" || gameState === "waiting" || gameState === "campaign" ||
           (gameState === "hosting" && !(hostPacedMode && roomData?.status === "started")))
-          ? "bg-slate-50 text-slate-900 overflow-y-auto"
+          ? cn(
+              "bg-slate-50 text-slate-900",
+              // The skills map keeps its map in view while the guide scrolls
+              // (position: sticky), which needs the page itself to be the
+              // scroller. overflow-x-clip still hides sideways overflow.
+              gameState === "campaign" ? "overflow-x-clip" : "overflow-y-auto",
+            )
           : "bg-[#050505] text-slate-100 selection:bg-blue-500/30 overflow-hidden",
       )}
     >
       {/* Every game-show screen — solo play, the class projector and a
           student's team view — stands on the same studio stage. */}
       {isGameShowScreen && <GameShowStage />}
+      {showCertificate && (
+        <Certificate
+          skills={CONCEPTS.map((c) => c.name)}
+          completedAt={pathCompletedAt ?? Date.now()}
+          onClose={() => setShowCertificate(false)}
+        />
+      )}
+      {/* Level-change sequence for the instructor's difficulty choice */}
+      <DifficultyShift shift={difficultyShift} />
 
       {/* Animated Background — purely decorative, so it is dropped entirely
           when the user has asked for reduced motion. */}
@@ -1296,7 +1427,13 @@ export default function App() {
         </div>
       )}
 
-      <main className="relative z-10 w-full max-w-5xl mx-auto px-4 py-8 lg:py-12 flex flex-col flex-1">
+      {/* The skills map gets more room on large screens: its map and guide sit side by side. */}
+      <main
+        className={cn(
+          "relative z-10 w-full max-w-5xl mx-auto px-4 py-8 lg:py-12 flex flex-col flex-1",
+          gameState === "campaign" && "xl:max-w-7xl 2xl:max-w-[92rem]",
+        )}
+      >
         <AnimatePresence mode="wait">
           {gameState === "campaign" && (
             <motion.div 
@@ -1309,6 +1446,24 @@ export default function App() {
               <SoloMap
                  unlockedConcepts={unlockedConcepts}
                  completedConcepts={completedConcepts}
+                 progress={Object.fromEntries(
+                   CONCEPTS.map((c) => [c.id, progressFor(c.id, masteredQuestions)]),
+                 )}
+                 stats={skillStats}
+                 reviewQuestions={Object.fromEntries(
+                   CONCEPTS.map((c) => {
+                     const ids = new Set(skillStats[c.id]?.toReview ?? []);
+                     return [
+                       c.id,
+                       bankQuestions
+                         .filter((q) => q.concept === c.id && ids.has(q.id))
+                         .map((q) => ({ id: q.id, question: q.question })),
+                     ];
+                   }),
+                 )}
+                 onPractiseReview={handlePractiseReview}
+                 onResetProgress={handleResetProgress}
+                 onCertificate={() => setShowCertificate(true)}
                  onSelectConcept={handleStartCampaignConcept}
                  onSelectAllTopics={handleStartAllTopics}
                  difficulty={soloDifficulty}
@@ -1620,7 +1775,12 @@ export default function App() {
                     mode={prefs.mode}
                     onModeChange={(mode) => updatePrefs({ mode })}
                     difficulty={prefs.difficulty}
-                    onDifficultyChange={(difficulty) => updatePrefs({ difficulty })}
+                    onDifficultyChange={(difficulty) => {
+                      if (difficulty !== prefs.difficulty) {
+                        triggerDifficultyShift(difficulty, difficultyAvailability(bankQuestions, null)[difficulty]);
+                      }
+                      updatePrefs({ difficulty });
+                    }}
                     questionCount={prefs.questionCount}
                     onQuestionCountChange={(questionCount) => updatePrefs({ questionCount })}
                     timePerQuestion={prefs.timePerQuestion}
@@ -3066,24 +3226,50 @@ export default function App() {
 
               {/* Campaign outcome: tell the learner where they stand and, if
                   they fell short, let them retry just the items they missed. */}
-              {activeCampaignConcept && (
+              {activeCampaignConcept && campaignProgress && (
                 <div
+                  data-testid="campaign-outcome"
                   className={cn(
-                    "rounded-2xl border p-5 text-center",
-                    hasPassedConcept(accuracy)
+                    "rounded-2xl border p-5 text-center space-y-3",
+                    campaignProgress.complete
                       ? "bg-emerald-500/10 border-emerald-500/30"
                       : "bg-amber-500/10 border-amber-500/30",
                   )}
                 >
-                  {hasPassedConcept(accuracy) ? (
+                  <ul className="flex flex-wrap justify-center gap-2" aria-label="Levels earned in this skill">
+                    {SKILL_LEVELS.filter((level) => campaignProgress.levels[level].total > 0).map((level) => {
+                      const earned = campaignProgress.levels[level].earned;
+                      return (
+                        <li
+                          key={level}
+                          className={cn(
+                            "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-bold uppercase tracking-wider",
+                            earned
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                              : "bg-white/5 border-white/15 text-slate-400",
+                          )}
+                        >
+                          {earned ? <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> : null}
+                          {level}
+                          <span className="sr-only">{earned ? " earned" : " not earned yet"}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {campaignProgress.complete ? (
                     <p className="font-bold text-emerald-400">
-                      Concept complete — {accuracy}% accuracy. Next concept unlocked.
+                      Skill complete: every level earned.{" "}
+                      {nextConceptId(CONCEPTS, activeCampaignConcept)
+                        ? `${CONCEPTS.find((c) => c.id === nextConceptId(CONCEPTS, activeCampaignConcept))?.name} is now open.`
+                        : "You have finished the whole path. Your certificate is waiting on the skills map."}
                     </p>
                   ) : (
                     <p className="font-bold text-amber-400">
-                      {accuracy}% accuracy — {CAMPAIGN_PASS_THRESHOLD}% is needed to
-                      unlock the next concept. Review the explanations above, then
-                      retry the questions you missed.
+                      {campaignProgress.earnedCount} of {campaignProgress.available} levels earned.{" "}
+                      {campaignMissed.length > 0
+                        ? "Read the explanations above, then retry the questions you missed."
+                        : "Head back to the map to play the next level."}{" "}
+                      Earn every level to complete this skill and open the next one.
                     </p>
                   )}
                 </div>
@@ -3091,8 +3277,9 @@ export default function App() {
 
               <div className="flex flex-col sm:flex-row gap-4 mt-8">
                 {activeCampaignConcept &&
-                  !hasPassedConcept(accuracy) &&
-                  getMissedQuestions(gameHistory as any).length > 0 && (
+                  campaignProgress &&
+                  !campaignProgress.complete &&
+                  campaignMissed.length > 0 && (
                     <motion.button
                       whileHover={{ scale: 1.02 }}
                       whileTap={{ scale: 0.98 }}
@@ -3100,7 +3287,7 @@ export default function App() {
                       className="flex-1 py-5 bg-amber-500 text-black font-bold rounded-2xl hover:bg-amber-400 transition-all flex items-center justify-center gap-2"
                     >
                       <RotateCcw className="w-5 h-5" />
-                      RETRY {getMissedQuestions(gameHistory as any).length} MISSED
+                      RETRY {campaignMissed.length} MISSED
                     </motion.button>
                   )}
                 <motion.button

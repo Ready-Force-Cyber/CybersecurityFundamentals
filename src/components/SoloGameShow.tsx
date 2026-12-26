@@ -462,7 +462,7 @@ export function SoloGameShow({
                       {roundSkill?.info ? (
                         <>
                           <div className="space-y-2">
-                            <p className={LABEL}>You'll practise</p>
+                            <p className={LABEL}>You'll practice</p>
                             <ul className="space-y-1.5">
                               {roundSkill.info.practise.map((line) => (
                                 <li key={line} className="flex gap-2 text-sm text-slate-200 leading-snug">
@@ -706,7 +706,7 @@ export function SoloGameShow({
                           <questionSkill.Icon className="w-5 h-5" />
                         </span>
                         <div className="min-w-0 space-y-0.5">
-                          <p className={LABEL}>Skill you just practised</p>
+                          <p className={LABEL}>Skill you just practiced</p>
                           <p className="font-bold text-white">{questionSkill.name}</p>
                           {questionSkill.info && (
                             <p className="text-sm text-slate-300 leading-snug">{questionSkill.info.bigQuestion}</p>

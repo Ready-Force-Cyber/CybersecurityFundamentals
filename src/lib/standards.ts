@@ -130,7 +130,18 @@ export interface StandardTag {
  * data and in the instructor's coverage report.
  */
 export function learnerStandardTags(question: Question): StandardTag[] {
-  const s = standardsFor(question);
+  return tagsFor(standardsFor(question));
+}
+
+/**
+ * The same tags for a whole skill, for the "Aligned to" line in its guide.
+ * Built from the skill's default alignment, so it needs no questions.
+ */
+export function conceptStandardTags(conceptId: string): StandardTag[] {
+  return tagsFor(CONCEPT_STANDARDS[conceptId as ConceptId] ?? {});
+}
+
+function tagsFor(s: QuestionStandards): StandardTag[] {
   return [
     ...(s.csta ?? []).map((id) => {
       const known = CSTA_STANDARDS[id];

@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
   selectConceptQuestions,
+  mergeNewBuiltIns,
+  ORIGINAL_BUILT_IN_IDS,
   reconcileBank,
   selectSoloQuestions,
   difficultyAvailability,
@@ -23,6 +25,24 @@ describe("question bank integrity", () => {
     for (const id of CONCEPT_IDS) {
       const forConcept = CYBER_QUESTIONS.filter((q) => q.concept === id);
       expect(forConcept.length, `concept ${id} has no questions`).toBeGreaterThan(0);
+    }
+  });
+
+  it("gives every skill at least three questions at every level", () => {
+    for (const id of CONCEPT_IDS) {
+      for (const difficulty of ["easy", "medium", "hard"] as const) {
+        const count = CYBER_QUESTIONS.filter((q) => q.concept === id && q.difficulty === difficulty).length;
+        expect(count, `${id} has ${count} ${difficulty} questions`).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it("writes four different options, one of them the answer, for every question", () => {
+    for (const q of CYBER_QUESTIONS) {
+      expect(q.options, `question ${q.id}`).toHaveLength(4);
+      expect(new Set(q.options).size, `question ${q.id} repeats an option`).toBe(4);
+      expect(q.options, `question ${q.id}`).toContain(q.correctAnswer);
+      expect(q.explanation.trim(), `question ${q.id} has no explanation`).not.toBe("");
     }
   });
 
@@ -137,6 +157,32 @@ describe("selectSoloQuestions", () => {
     expect(picked).toHaveLength(3);
   });
 
+  it("puts every skill in a capped all-topics round, whatever the bank order", () => {
+    const picked = selectSoloQuestions(CYBER_QUESTIONS, { conceptId: null, difficulty: "all", limit: 10 });
+    expect(picked).toHaveLength(10);
+    const perSkill = CONCEPT_IDS.map((id) => picked.filter((q) => q.concept === id).length);
+    expect(perSkill).toEqual([2, 2, 2, 2, 2]);
+    expect(new Set(picked.map((q) => q.id)).size).toBe(10);
+  });
+
+  it("draws a different capped round when given randomness, still covering every skill", () => {
+    let n = 0;
+    const rng = () => ((n += 0.37) % 1);
+    const plain = selectSoloQuestions(CYBER_QUESTIONS, { conceptId: null, difficulty: "all", limit: 10 });
+    const mixed = selectSoloQuestions(CYBER_QUESTIONS, { conceptId: null, difficulty: "all", limit: 10, rng });
+    expect(mixed).toHaveLength(10);
+    expect(new Set(mixed.map((q) => q.concept)).size).toBe(CONCEPT_IDS.length);
+    expect(mixed.map((q) => q.id)).not.toEqual(plain.map((q) => q.id));
+  });
+
+  it("runs a skill's mission from easy to hard", () => {
+    for (const id of CONCEPT_IDS) {
+      const levels = selectSoloQuestions(CYBER_QUESTIONS, { conceptId: id, difficulty: "all" }).map((q) => q.difficulty);
+      const rank = { easy: 0, medium: 1, hard: 2 } as const;
+      expect([...levels].sort((a, b) => rank[a] - rank[b])).toEqual(levels);
+    }
+  });
+
   it("ignores a limit larger than the pool", () => {
     const picked = selectSoloQuestions(CYBER_QUESTIONS, {
       conceptId: "integrity",
@@ -243,5 +289,40 @@ describe("reconcileBank", () => {
       expect(questions).toEqual(CYBER_QUESTIONS);
       expect(repaired).toBe(false);
     }
+  });
+});
+
+describe("mergeNewBuiltIns", () => {
+  const original = CYBER_QUESTIONS.filter((q) => ORIGINAL_BUILT_IN_IDS.includes(q.id));
+  const custom = { ...CYBER_QUESTIONS[0], id: "q-custom01", question: "An instructor's own question?" };
+
+  it("adds the new built-in questions to a bank saved before they existed", () => {
+    const stored = [...original, custom];
+    const merged = mergeNewBuiltIns(stored, CYBER_QUESTIONS, undefined);
+    expect(merged.added).toBe(CYBER_QUESTIONS.length - original.length);
+    expect(merged.questions).toHaveLength(CYBER_QUESTIONS.length + 1);
+    // The instructor's edits come first and are untouched.
+    expect(merged.questions.slice(0, stored.length)).toEqual(stored);
+    expect(new Set(merged.questions.map((q) => q.id)).size).toBe(merged.questions.length);
+  });
+
+  it("does not bring back an original question the instructor removed", () => {
+    const stored = original.filter((q) => q.id !== "3");
+    const merged = mergeNewBuiltIns(stored, CYBER_QUESTIONS, undefined);
+    expect(merged.questions.some((q) => q.id === "3")).toBe(false);
+  });
+
+  it("adds nothing the second time, even if a new question was then removed", () => {
+    const first = mergeNewBuiltIns(original, CYBER_QUESTIONS, undefined);
+    const trimmed = first.questions.filter((q) => q.id !== "20");
+    const second = mergeNewBuiltIns(trimmed, CYBER_QUESTIONS, first.offered);
+    expect(second.added).toBe(0);
+    expect(second.questions).toBe(trimmed);
+  });
+
+  it("leaves a bank that already has every built-in question alone", () => {
+    const merged = mergeNewBuiltIns(CYBER_QUESTIONS, CYBER_QUESTIONS, undefined);
+    expect(merged.added).toBe(0);
+    expect(merged.questions).toBe(CYBER_QUESTIONS);
   });
 });

@@ -26,11 +26,11 @@ export const SKILL_INFO: Record<string, SkillInfo> = {
     realLife:
       "A bank doesn't rely on one lock. It has cameras, guards, alarms and a vault. If one fails, the others still protect the money.",
     terms: [
-      { term: "Threat", meaning: "Anything that could cause harm, from a hacker to a power cut." },
+      { term: "Threat", meaning: "Anything that could cause harm, from a hacker to a power outage." },
       { term: "Defense in depth", meaning: "Several layers of protection working together." },
       { term: "Incident response", meaning: "The plan a team follows when something goes wrong." },
     ],
-    jobs: ["SOC analyst", "Incident responder", "Security engineer"],
+    jobs: ["Security operations (SOC) analyst", "Incident responder", "Security engineer"],
   },
   confidentiality: {
     bigQuestion: "Who is allowed to see this information?",
@@ -40,7 +40,7 @@ export const SKILL_INFO: Record<string, SkillInfo> = {
       "Share sensitive information the safe way",
     ],
     realLife:
-      "Your medical records are between you and your doctor. Access rules and encryption keep everyone else out, even if a laptop is lost.",
+      "Your medical records are meant for you and the people treating you. Access rules and encryption keep them private, even if a laptop is lost.",
     terms: [
       { term: "Encryption", meaning: "Scrambling data so only someone with the key can read it." },
       { term: "Least privilege", meaning: "Giving people only the access their job needs." },
@@ -56,7 +56,7 @@ export const SKILL_INFO: Record<string, SkillInfo> = {
       "Keep records that show who changed what",
     ],
     realLife:
-      "If someone could quietly turn a $50 bank transfer into $5,000, nobody could trust the bank. Integrity checks make any change obvious.",
+      "If someone could quietly turn a $50 bank transfer into $5,000, nobody could trust the bank. Integrity checks make sure a change like that gets noticed.",
     terms: [
       { term: "Hash", meaning: "A digital fingerprint of a file. Change the file and the fingerprint changes." },
       { term: "Digital signature", meaning: "Proof of who sent something, and that it wasn't altered." },
@@ -76,7 +76,7 @@ export const SKILL_INFO: Record<string, SkillInfo> = {
     terms: [
       { term: "Backup", meaning: "A separate copy of your data that you can restore from." },
       { term: "Redundancy", meaning: "A spare that takes over when the main system fails." },
-      { term: "DDoS attack", meaning: "Flooding a site with fake traffic so real users can't get in." },
+      { term: "DDoS attack", meaning: "A distributed denial-of-service attack: flooding a site with junk traffic from many computers so real users can't get in." },
     ],
     jobs: ["Network administrator", "Systems administrator", "Cloud engineer"],
   },
@@ -88,11 +88,11 @@ export const SKILL_INFO: Record<string, SkillInfo> = {
       "Check that websites and devices are genuine too",
     ],
     realLife:
-      "At a cash machine your card alone isn't enough: you also need your PIN. Something you have plus something you know is multi-factor authentication.",
+      "At an ATM your card alone isn't enough: you also need your PIN. Something you have plus something you know is multi-factor authentication.",
     terms: [
-      { term: "MFA", meaning: "Multi-factor authentication: two or more proofs, like a password plus a code." },
+      { term: "MFA", meaning: "Multi-factor authentication: two or more different kinds of proof, like a password plus a code from your phone." },
       { term: "Passkey", meaning: "A sign-in kept on your device that replaces a password." },
-      { term: "Certificate", meaning: "A digital ID that proves a website or server is the real one." },
+      { term: "Certificate", meaning: "A digital ID that helps prove a website or server is the real one." },
     ],
     jobs: ["Identity and access administrator", "Help desk technician", "Security analyst"],
   },

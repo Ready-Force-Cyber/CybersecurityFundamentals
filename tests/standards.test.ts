@@ -3,6 +3,7 @@ import {
   standardsFor,
   standardsCoverage,
   learnerStandardTags,
+  conceptStandardTags,
   CONCEPT_STANDARDS,
   SECURITY_PLUS_DOMAINS,
   NICE_CATEGORIES,
@@ -208,5 +209,21 @@ describe("learnerStandardTags", () => {
     expect(tags).toEqual([
       { label: "CSTA 9Z-XX-99", title: "CSTA K-12 Computer Science Standard 9Z-XX-99", anchor: "student" },
     ]);
+  });
+});
+
+describe("conceptStandardTags", () => {
+  it("gives every skill student and workforce tags, matching what its questions show", () => {
+    for (const c of CONCEPTS) {
+      const tags = conceptStandardTags(c.id);
+      expect(tags.some((t) => t.anchor === "student"), `${c.id} student`).toBe(true);
+      expect(tags.some((t) => t.anchor === "workforce"), `${c.id} workforce`).toBe(true);
+      expect(tags).toEqual(learnerStandardTags(q({ concept: c.id as ConceptId })));
+      for (const t of tags) expect(t.title.length).toBeGreaterThan(t.label.length);
+    }
+  });
+
+  it("returns nothing for something that is not a skill", () => {
+    expect(conceptStandardTags("all_topics")).toEqual([]);
   });
 });
