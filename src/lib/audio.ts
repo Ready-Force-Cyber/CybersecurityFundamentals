@@ -106,6 +106,14 @@ class AudioController {
     setTimeout(() => this.playComplexTone([800, 1600], 'sine', 0.6, 0.06), 200);
   }
 
+  playLevelShift() {
+    // Rising whoosh into the flash, then a bright chord as the banner lands.
+    this.playTone(180, 'sawtooth', 0.55, 0.03, 1400);
+    setTimeout(() => this.playComplexTone([220, 330, 440], 'triangle', 0.35, 0.05, 2400), 500);
+    setTimeout(() => this.playComplexTone([523.25, 659.25, 783.99, 1046.5], 'sine', 0.9, 0.07), 950);
+    setTimeout(() => this.playTone(2093, 'sine', 0.35, 0.03, 3136), 1650);
+  }
+
   playEnd() {
     // Triumphant ending chord arpeggio
     this.playTone(440, 'triangle', 0.15, 0.08); // A4

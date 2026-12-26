@@ -5,6 +5,8 @@ import {
   SOLO_DIFFICULTIES,
   type SoloDifficulty,
 } from "../lib/questions";
+import { DIFFICULTY_THEMES } from "../lib/difficulty-theme";
+import { DifficultyShift, useDifficultyShift } from "./DifficultyShift";
 
 export const CONCEPTS = [
   { id: "art_of_defending", name: "Art of Defending", icon: "🛡️" },
@@ -47,9 +49,18 @@ export function SoloMap({
   conceptCounts,
 }: SoloMapProps) {
   const allTopicsCount = availability[difficulty] ?? 0;
+  const theme = DIFFICULTY_THEMES[difficulty];
+  const { shift, trigger } = useDifficultyShift();
+
+  const changeDifficulty = (level: SoloDifficulty) => {
+    if (level === difficulty) return;
+    trigger(level, availability[level] ?? 0);
+    onDifficultyChange(level);
+  };
 
   return (
     <div className="flex-1 w-full max-w-5xl mx-auto flex flex-col p-6">
+      <DifficultyShift shift={shift} />
       <div className="flex justify-between items-center mb-8">
         <div>
           <h2 className="text-3xl font-extrabold tracking-tight text-slate-900 flex items-center gap-2">
@@ -79,13 +90,14 @@ export function SoloMap({
             return (
               <button
                 key={level}
-                onClick={() => !disabled && onDifficultyChange(level)}
+                onClick={() => !disabled && changeDifficulty(level)}
+                aria-pressed={difficulty === level}
                 disabled={disabled}
                 title={disabled ? "No questions at this level yet" : `${count} questions available`}
                 className={cn(
                   "px-4 py-2 rounded-xl border text-sm font-bold transition-all",
                   difficulty === level
-                    ? "bg-blue-600 text-white border-blue-700"
+                    ? cn(DIFFICULTY_THEMES[level].activeButton, "shadow-lg scale-105")
                     : disabled
                       ? "bg-slate-50 text-slate-300 border-slate-200 cursor-not-allowed"
                       : "bg-white text-slate-600 border-slate-200 hover:bg-blue-50",
@@ -140,6 +152,13 @@ export function SoloMap({
 
       <div className="flex-1 bg-white border border-slate-200 rounded-[2.5rem] p-8 md:p-12 overflow-hidden relative shadow-sm">
          <div className="absolute inset-0 opacity-[0.03] pointer-events-none bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-blue-900 via-transparent to-transparent" />
+         {/* Tier-coloured glow: the board stays re-skinned after the transition. */}
+         <div
+           className={cn(
+             "absolute inset-x-0 top-0 h-56 pointer-events-none bg-gradient-to-b to-transparent transition-colors duration-700",
+             theme.glow,
+           )}
+         />
 
          <div className="relative flex flex-col items-center justify-between h-full max-h-[600px] max-w-xl mx-auto gap-8">
            {CONCEPTS.map((concept, idx) => {
@@ -150,7 +169,15 @@ export function SoloMap({
              const canStart = isUnlocked && !isEmpty;
 
              return (
-               <div key={concept.id} className="relative flex flex-col items-center w-full z-10">
+               <motion.div
+                 // Re-keyed per difficulty so each card flips back in, one
+                 // after another, as the transition's flash clears.
+                 key={`${concept.id}-${difficulty}`}
+                 initial={shift ? { opacity: 0, rotateX: -90, scale: 0.9 } : false}
+                 animate={{ opacity: 1, rotateX: 0, scale: 1 }}
+                 transition={{ delay: 0.75 + idx * 0.09, type: "spring", stiffness: 260, damping: 18 }}
+                 className="relative flex flex-col items-center w-full z-10"
+               >
                  {/* Connection Line */}
                  {idx < CONCEPTS.length - 1 && (
                    <div className="absolute top-[100%] left-1/2 -translate-x-1/2 h-16 w-1 border-l-2 border-dashed border-slate-200 -z-10" />
@@ -220,7 +247,7 @@ export function SoloMap({
                      )}
                    </div>
                  </motion.button>
-               </div>
+               </motion.div>
              )
            })}
          </div>
