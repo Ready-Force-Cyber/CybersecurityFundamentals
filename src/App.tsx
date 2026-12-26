@@ -1307,12 +1307,19 @@ export default function App() {
   // complete, and the next one opens, once every level of it is earned.
   // The round's score is recorded once, even if this effect runs again.
   const recordedRound = useRef<unknown>(null);
+  /** The mission just finished: its points, and the best before it. */
+  const [roundPoints, setRoundPoints] = useState<{ points: number; previousBest: number | null } | null>(null);
   useEffect(() => {
     if (gameState !== "results" || !activeCampaignConcept) return;
     if (recordedRound.current !== gameHistory) {
       recordedRound.current = gameHistory;
       const retry = !!retryQuestions;
-      setSkillStats((book) => recordRound(book, activeCampaignConcept, gameHistory, { retry, at: Date.now() }));
+      // The points are a bonus beside the right answers; a full mission's
+      // total is kept as a personal best to beat.
+      setRoundPoints(retry ? null : { points: score, previousBest: skillStats[activeCampaignConcept]?.bestPoints ?? null });
+      setSkillStats((book) =>
+        recordRound(book, activeCampaignConcept, gameHistory, { retry, at: Date.now(), points: score }),
+      );
     }
     const earnedNow = correctQuestionIds(gameHistory);
     const mastered = new Set([...masteredQuestions, ...earnedNow]);
@@ -2597,6 +2604,12 @@ export default function App() {
                 }
                 questions={filteredQuestions}
                 check={(questionId, answer) => api.checkAnswer(questionId, answer)}
+                hint={(questionId) => api.getHint(questionId)}
+                bestPoints={
+                  !soloAllTopics && activeCampaignConcept && !retryQuestions
+                    ? (skillStats[activeCampaignConcept]?.bestPoints ?? null)
+                    : null
+                }
                 onFinish={({ score: finalScore, history }) => {
                   setScore(finalScore);
                   setGameHistory(history);
@@ -3263,6 +3276,17 @@ export default function App() {
                       );
                     })}
                   </ul>
+                  {roundPoints && (
+                    <p data-testid="round-points" className="text-sm text-slate-300">
+                      Bonus points this mission:{" "}
+                      <strong className="font-mono text-amber-300">{roundPoints.points}</strong>.{" "}
+                      {roundPoints.previousBest === null
+                        ? "That is your first score to beat for this skill."
+                        : roundPoints.points > roundPoints.previousBest
+                          ? `A new personal best (it was ${roundPoints.previousBest}).`
+                          : `Your best for this skill is ${roundPoints.previousBest}.`}
+                    </p>
+                  )}
                   {campaignProgress.complete ? (
                     <p className="font-bold text-emerald-400">
                       Skill complete: every level earned.{" "}

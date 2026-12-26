@@ -240,6 +240,20 @@ describe("Worker: answer key exposure", () => {
     expect(missing.status).toBe(404);
   });
 
+  it("gives a solo-practice hint: one wrong option, never the answer", async () => {
+    const env = makeEnv();
+    const q = CYBER_QUESTIONS[0];
+    const hint: any = await (await call(env, "/api/questions/hint", { body: { questionId: q.id } })).json();
+    expect(q.options).toContain(hint.remove);
+    expect(hint.remove).not.toBe(q.correctAnswer);
+    expect(Object.keys(hint)).toEqual(["remove"]);
+
+    const again: any = await (await call(env, "/api/questions/hint", { body: { questionId: q.id } })).json();
+    expect(again.remove).toBe(hint.remove);
+
+    expect((await call(env, "/api/questions/hint", { body: { questionId: "nope" } })).status).toBe(404);
+  });
+
   it("adds, edits and removes one question at a time, for instructors only", async () => {
     const env = makeEnv();
     const newQuestion = {

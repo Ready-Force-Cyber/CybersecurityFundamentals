@@ -17,6 +17,7 @@ import {
   toPublicQuestion,
   gradeAnswer,
   revealAnswer,
+  hintFor,
   selectQuizQuestions,
   serveQuizQuestion,
   answerQuizQuestion,
@@ -357,6 +358,18 @@ async function startServer() {
       return res.status(423).json({ error: LIVE_LOCK_MESSAGE, locked: true });
     }
     res.json(revealAnswer(question, answer));
+  });
+
+  // A solo-practice hint: one wrong option to cross out. Under the same lock
+  // as grading, so it gives nothing away about a question on screen in class.
+  app.post("/api/questions/hint", (req, res) => {
+    const { questionId } = req.body ?? {};
+    const question = questionBank.find((q) => q.id === questionId);
+    if (!question) return res.status(404).json({ error: "Question not found." });
+    if (isLocked(liveLocks, question.id, Date.now())) {
+      return res.status(423).json({ error: LIVE_LOCK_MESSAGE, locked: true });
+    }
+    res.json(hintFor(question));
   });
 
   // Restore the built-in bank. The built-in questions live on the server

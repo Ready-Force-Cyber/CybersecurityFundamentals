@@ -77,6 +77,40 @@ describe("parseStatsBook", () => {
         integrity: { attempts: -3, best: { correct: 9, total: 2, at: 1 }, last: "x", toReview: ["a", 7, null] },
         junk: 5,
       }),
-    ).toEqual({ integrity: { attempts: 0, best: null, last: null, toReview: ["a"] } });
+    ).toEqual({ integrity: { attempts: 0, best: null, last: null, bestPoints: null, toReview: ["a"] } });
+  });
+});
+
+describe("best points", () => {
+  const round = [answer("a", true), answer("b", true)];
+
+  it("keeps the highest points total from a full mission", () => {
+    let book: StatsBook = recordRound({}, "integrity", round, { retry: false, at: 1, points: 900 });
+    expect(book.integrity.bestPoints).toBe(900);
+    book = recordRound(book, "integrity", round, { retry: false, at: 2, points: 400 });
+    expect(book.integrity.bestPoints).toBe(900);
+    book = recordRound(book, "integrity", round, { retry: false, at: 3, points: 1500 });
+    expect(book.integrity.bestPoints).toBe(1500);
+  });
+
+  it("counts a mission that scored zero, and ignores a retry", () => {
+    let book: StatsBook = recordRound({}, "integrity", round, { retry: false, at: 1, points: 0 });
+    expect(book.integrity.bestPoints).toBe(0);
+    book = recordRound(book, "integrity", round, { retry: true, at: 2, points: 5000 });
+    expect(book.integrity.bestPoints).toBe(0);
+  });
+
+  it("is empty when no points were given, and for records saved before points were kept", () => {
+    expect(recordRound({}, "integrity", round, full).integrity.bestPoints).toBeNull();
+    const old = parseStatsBook({ integrity: { attempts: 1, best: null, last: null, toReview: [] } });
+    expect(old.integrity.bestPoints).toBeNull();
+    expect(recordRound(old, "integrity", round, { retry: false, at: 5, points: 300 }).integrity.bestPoints).toBe(300);
+  });
+
+  it("drops a saved value that is not a sensible number", () => {
+    for (const bad of [-5, "900", NaN, null, {}]) {
+      expect(parseStatsBook({ integrity: { attempts: 1, toReview: [], bestPoints: bad } }).integrity.bestPoints).toBeNull();
+    }
+    expect(parseStatsBook({ integrity: { attempts: 1, toReview: [], bestPoints: 1200 } }).integrity.bestPoints).toBe(1200);
   });
 });

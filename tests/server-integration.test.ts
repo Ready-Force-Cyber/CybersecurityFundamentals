@@ -116,6 +116,24 @@ describe("answer key exposure", () => {
     expect((await check({ questionId: "no-such-question", answer: "x" })).status).toBe(404);
   });
 
+  it("gives a solo-practice hint: one wrong option, never the answer", async () => {
+    const q = CYBER_QUESTIONS[0];
+    const ask = (questionId: string) =>
+      fetch(`${BASE}/api/questions/hint`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ questionId }),
+      });
+
+    const hint: any = await (await ask(q.id)).json();
+    expect(q.options).toContain(hint.remove);
+    expect(hint.remove).not.toBe(q.correctAnswer);
+    expect(Object.keys(hint)).toEqual(["remove"]);
+    expect(((await (await ask(q.id)).json()) as any).remove).toBe(hint.remove);
+
+    expect((await ask("no-such-question")).status).toBe(404);
+  });
+
   it("only lets an instructor reset the bank", async () => {
     const res = await fetch(`${BASE}/api/questions/reset`, { method: "POST" });
     expect(res.status).toBe(401);
@@ -475,6 +493,8 @@ describe("session lifecycle", () => {
     const served: any = await (await post(`/api/session/${quiz.code}/quiz/next`, { playerId: p.playerId, playerToken: p.playerToken })).json();
     const lookup = await post("/api/questions/check", { questionId: served.question.id, answer: "x" });
     expect(lookup.status).toBe(423);
+    // A hint would narrow the answer for the class, so it is locked too.
+    expect((await post("/api/questions/hint", { questionId: served.question.id })).status).toBe(423);
 
     // Game show: a points spin locks its question; the next turn unlocks it.
     const gs: any = await (await post("/api/session", { mode: "gameshow", teamCount: 2, rounds: 3 }, true)).json();
@@ -489,6 +509,7 @@ describe("session lifecycle", () => {
     expect(state.gameshow.phase).toBe("question");
     const qid = state.gameshow.questionId;
     expect((await post("/api/questions/check", { questionId: qid, answer: "x" })).status).toBe(423);
+    expect((await post("/api/questions/hint", { questionId: qid })).status).toBe(423);
     await post(`/api/session/${gs.code}/next-turn`, {}, true);
     // Unlocked again unless the same question is also on screen in the quiz above.
     if (qid !== served.question.id) {

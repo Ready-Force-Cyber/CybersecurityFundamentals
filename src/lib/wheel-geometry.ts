@@ -26,3 +26,35 @@ export const boundaryAngle = (index: number): number => fromTopClockwise(index *
 
 /** The wheel group's rotation.z for a wheel rotation in degrees. */
 export const wheelRotationZ = (degrees: number): number => -degrees * DEG;
+
+/** How far from the hub a segment's label sits, as a share of the face radius. */
+export const LABEL_RADIUS = 0.66;
+
+/** The centre of a segment, clockwise from the top, in degrees. */
+export const segmentMidDeg = (index: number): number => (index + 0.5) * SEGMENT_DEG;
+
+/**
+ * The lines of a segment's label. Point values stay as they are. Word labels
+ * ("Lose a Turn") are written in capitals and split over two balanced lines
+ * when they have more than one word, so they can be drawn large enough to
+ * read inside a narrow segment.
+ */
+export function wheelLabelLines(label: string, kind: string): string[] {
+  if (kind === "points") return [label];
+  const words = label.toUpperCase().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return words;
+  // Try every split point; keep the one whose longer line is shortest. On a
+  // tie the later split wins, so a short word stays with the line before it
+  // ("LOSE A / TURN", not "LOSE / A TURN").
+  let best: string[] = [words.join(" ")];
+  let bestLength = Infinity;
+  for (let i = 1; i < words.length; i++) {
+    const lines = [words.slice(0, i).join(" "), words.slice(i).join(" ")];
+    const longest = Math.max(lines[0].length, lines[1].length);
+    if (longest <= bestLength) {
+      best = lines;
+      bestLength = longest;
+    }
+  }
+  return best;
+}

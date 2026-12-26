@@ -33,6 +33,11 @@ export interface AnswerReveal {
   explanation: string;
 }
 
+/** A solo-practice hint: one wrong option to cross out, or none. */
+export interface AnswerHint {
+  remove: string | null;
+}
+
 /** The server's reply when a live-quiz player asks for their question. */
 export type QuizNext =
   | { done: true; total: number; score: number }
@@ -114,6 +119,10 @@ export const api = {
   /** Grade one solo-practice answer on the server. Nothing is recorded. */
   checkAnswer: (questionId: string, answer: string): Promise<AnswerReveal> =>
     req("/api/questions/check", { method: "POST", body: JSON.stringify({ questionId, answer }) }),
+
+  /** Ask the server for a solo-practice hint: one wrong option to cross out. */
+  getHint: (questionId: string): Promise<AnswerHint> =>
+    req("/api/questions/hint", { method: "POST", body: JSON.stringify({ questionId }) }),
 
   /** Restore the built-in question bank (instructor only). */
   resetQuestions: (): Promise<{ questions: any[] }> =>

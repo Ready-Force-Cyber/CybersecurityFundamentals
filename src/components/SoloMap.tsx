@@ -1329,7 +1329,13 @@ export function SoloMap({
 
                           {/* How the missions went */}
                           {record.attempts > 0 && record.last && record.best ? (
-                            <dl data-testid="skill-scores" className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-100">
+                            <dl
+                              data-testid="skill-scores"
+                              className={cn(
+                                "grid gap-2 pt-1 border-t border-slate-100",
+                                record.bestPoints !== null ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3",
+                              )}
+                            >
                               <div className="pt-2.5">
                                 <dt className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Last mission</dt>
                                 <dd className="text-sm font-bold text-slate-900">{scoreText(record.last)}</dd>
@@ -1344,6 +1350,13 @@ export function SoloMap({
                                 <dt className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Missions played</dt>
                                 <dd className="text-sm font-bold text-slate-900">{record.attempts}</dd>
                               </div>
+                              {record.bestPoints !== null && (
+                                <div className="pt-2.5" data-testid="best-points">
+                                  <dt className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Best points</dt>
+                                  <dd className="text-sm font-bold text-slate-900">{record.bestPoints}</dd>
+                                  <dd className="text-xs text-slate-500">in one mission</dd>
+                                </div>
+                              )}
                             </dl>
                           ) : (
                             <p className="text-xs text-slate-500 pt-2.5 border-t border-slate-100">

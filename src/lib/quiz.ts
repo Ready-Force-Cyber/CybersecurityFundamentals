@@ -83,6 +83,28 @@ export function revealAnswer(q: Question, answer: unknown): AnswerReveal {
   };
 }
 
+/** A hint for solo practice: one wrong option to cross out, or none. */
+export interface AnswerHint {
+  remove: string | null;
+}
+
+/**
+ * Pick one wrong option to take away. It is the same option every time for a
+ * given question, whatever order its options are in, so asking again never
+ * narrows the choice further. A question
+ * with fewer than three options gets no hint, because removing one would give
+ * the answer away.
+ */
+export function hintFor(q: Question): AnswerHint {
+  const options = Array.isArray(q.options) ? q.options.filter((o): o is string => typeof o === "string") : [];
+  // Sorted, so the pick does not depend on the order the options are stored in.
+  const wrong = options.filter((o) => !gradeAnswer(q, o)).sort();
+  // No hint either when the key matches none of the options (a broken question).
+  if (options.length < 3 || wrong.length === 0 || wrong.length === options.length) return { remove: null };
+  const rng = seededRng(`hint:${q.id}`);
+  return { remove: wrong[Math.min(wrong.length - 1, Math.floor(rng() * wrong.length))] };
+}
+
 // ---- Live quiz --------------------------------------------------------------
 
 export const QUIZ_BASE_POINTS = 100;

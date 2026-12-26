@@ -9,6 +9,7 @@ import {
   ChevronRight,
   HelpCircle,
   Layers,
+  Lightbulb,
   ListChecks,
   LogOut,
   ShieldCheck,
@@ -24,14 +25,14 @@ import { learnerStandardTags } from "../lib/standards";
 import { SKILL_INFO } from "../lib/skill-info";
 import { SKILL_LEVELS, goalSentence, roundGoals, type LevelProgress, type SkillLevel } from "../lib/campaign";
 import type { Question } from "../constants";
-import type { AnswerReveal } from "../lib/api";
+import type { AnswerHint, AnswerReveal } from "../lib/api";
 import {
-  WHEEL,
-  BANKRUPT_PENALTY,
+  SOLO_WHEEL,
+  SOLO_SETBACK_PENALTY,
   createSoloGameShowState,
   soloContinue,
   spinWheel,
-  applySpin,
+  applySoloSpin,
   applyAnswer,
 } from "../lib/gameshow";
 import { Podium } from "./Podium";
@@ -39,10 +40,14 @@ import { GameWheel, nextWheelRotation, SPIN_SECONDS } from "./Wheel";
 import { CONCEPTS, CONCEPT_ICON_COMPONENTS } from "./SoloMap";
 
 // Solo practice as a one-player game show: spin the wheel to set what the
-// next question is worth, answer it, bank the points. Same wheel and scoring
-// as the class game show. The learner still attempts every question in the
-// set — hazards cost points or a spin, never a question — and there is no
-// countdown, so nobody is rushed through the reading.
+// next question is worth, answer it, bank the points. The wheel is the class
+// game show's with two changes for one player: "Lose a Turn" is a Hint, and a
+// Setback costs less. The learner still attempts every question in the set —
+// the word segments cost a few points or a spin, never a question — and there
+// is no countdown, so nobody is rushed through the reading.
+//
+// Points are a bonus. What earns a level is right answers, so the header
+// counts those first and the points second.
 
 export interface SoloHistoryEntry {
   question: Question;
@@ -58,6 +63,10 @@ export interface SoloGameShowProps {
   questions: Question[];
   /** Ask the server to grade one answer. */
   check: (questionId: string, answer: string) => Promise<AnswerReveal>;
+  /** Ask the server for a hint: one wrong option to cross out. */
+  hint?: (questionId: string) => Promise<AnswerHint>;
+  /** The most points scored in one mission of this skill so far, if any. */
+  bestPoints?: number | null;
   onFinish: (result: { score: number; history: SoloHistoryEntry[] }) => void;
   onExit: () => void;
   reducedMotion?: boolean;
@@ -111,6 +120,8 @@ export function SoloGameShow({
   title,
   questions: incoming,
   check,
+  hint,
+  bestPoints = null,
   onFinish,
   onExit,
   reducedMotion = false,
@@ -138,8 +149,17 @@ export function SoloGameShow({
   const [reveal, setReveal] = useState<AnswerReveal | null>(null);
   const [awarded, setAwarded] = useState(0);
   const [setbackLoss, setSetbackLoss] = useState(0);
-  /** A Setback also cancels an armed Double; say so rather than drop it silently. */
-  const [setbackTookDouble, setSetbackTookDouble] = useState(false);
+  // A hint won on the wheel waits here until a question can use it. The ref
+  // is for the spin's own timer, which outlives the render that started it.
+  const [hintReady, setHintReadyState] = useState(false);
+  const hintReadyNow = useRef(false);
+  const setHintReady = (ready: boolean) => {
+    hintReadyNow.current = ready;
+    setHintReadyState(ready);
+  };
+  /** The option the hint crossed out on the question now on screen. */
+  const [removed, setRemoved] = useState<string | null>(null);
+  const shownQuestion = useRef<string | null>(null);
   // Why the last check failed: offline, or the question is live in a class.
   const [checkError, setCheckError] = useState<false | "network" | "locked">(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
@@ -210,8 +230,8 @@ export function SoloGameShow({
 
   const spin = () => {
     if (stageNow.current !== "idle" || !question) return;
-    const landed = spinWheel();
-    const index = WHEEL.findIndex((s) => s.id === landed.id);
+    const landed = spinWheel(Math.random, SOLO_WHEEL);
+    const index = SOLO_WHEEL.findIndex((s) => s.id === landed.id);
     setRotation((r) => nextWheelRotation(r, index));
     setStage("spinning");
     setConfirmLeave(false);
@@ -219,18 +239,33 @@ export function SoloGameShow({
     const land = () => {
       stopTimers();
       if (landed.kind === "points") {
-        setGame((g) => applySpin(g, landed, question.id));
+        setGame((g) => applySoloSpin(g, landed, question.id));
         setPicked(null);
         setReveal(null);
         setCheckError(false);
+        setRemoved(null);
         shownAt.current = Date.now();
+        shownQuestion.current = question.id;
         setStage("question");
-      } else {
-        if (landed.kind === "bankrupt") {
-          setSetbackLoss(Math.min(score, BANKRUPT_PENALTY));
-          setSetbackTookDouble(game.doubleNext);
+        if (hintReadyNow.current && hint) {
+          const id = question.id;
+          hint(id)
+            .then((found) => {
+              // Use it only if this question is still waiting for an answer.
+              // Otherwise (answered already, or no hint can be given for this
+              // question) it is kept for the next one.
+              if (!found.remove || shownQuestion.current !== id || stageNow.current !== "question") return;
+              setRemoved(found.remove);
+              setHintReady(false);
+            })
+            .catch(() => {
+              // Offline, or the question is live in a class: keep the hint.
+            });
         }
-        setGame((g) => applySpin(g, landed, null));
+      } else {
+        if (landed.kind === "bankrupt") setSetbackLoss(Math.min(score, SOLO_SETBACK_PENALTY));
+        if (landed.kind === "hint") setHintReady(true);
+        setGame((g) => applySoloSpin(g, landed, null));
         setStage("hazard");
       }
     };
@@ -245,7 +280,7 @@ export function SoloGameShow({
   };
 
   const answer = async (option: string) => {
-    if (stageNow.current !== "question" || !question) return;
+    if (stageNow.current !== "question" || !question || option === removed) return;
     setPicked(option);
     setCheckError(false);
     setStage("checking");
@@ -322,13 +357,15 @@ export function SoloGameShow({
     stage === "spinning"
       ? "Spinning the wheel."
       : stage === "hazard" && segment
-        ? hazardText(segment.kind, setbackLoss, setbackTookDouble).title
+        ? `${hazardText(segment.kind, setbackLoss).title.replace(/[.!?]+$/, "")}. ${hazardText(segment.kind, setbackLoss).body}`
         : stage === "question" && segment
-          ? `The wheel landed on ${segment.label}. This question is worth ${worth} points.`
+          ? `The wheel landed on ${segment.label}. This question is worth ${worth} points.${
+              removed ? " Your hint crossed out one wrong answer." : ""
+            }`
           : stage === "feedback" && reveal
             ? reveal.correct
-              ? `Correct. You scored ${awarded} points. Your score is ${score}.`
-              : `Not quite. The correct answer is: ${(reveal.correctAnswer ?? "").replace(/[.!?]+$/, "")}. Your score is ${score}.`
+              ? `Correct. You have ${rightCount} of ${total} right, and ${score} points.`
+              : `Not quite. The correct answer is: ${(reveal.correctAnswer ?? "").replace(/[.!?]+$/, "")}. You have ${rightCount} of ${total} right.`
             : "";
 
   return (
@@ -359,16 +396,9 @@ export function SoloGameShow({
         </div>
 
         <div className="order-3 lg:order-2 flex-1 min-w-[9rem] lg:flex-none lg:w-52">
-          <div className="flex items-baseline justify-between gap-3">
-            <p className={LABEL}>
-              Question {Math.min(qIndex + 1, total)} of {total}
-            </p>
-            {results.length > 0 && (
-              <p className="text-xs font-bold text-emerald-300">
-                {rightCount} of {results.length} right
-              </p>
-            )}
-          </div>
+          <p className={LABEL}>
+            Question {Math.min(qIndex + 1, total)} of {total}
+          </p>
           <ol className="mt-2 flex gap-1" aria-hidden="true">
             {questions.map((q, i) => (
               <li
@@ -388,16 +418,37 @@ export function SoloGameShow({
           </ol>
         </div>
 
-        <div className="order-4 lg:order-3 text-right">
-          <p className={LABEL}>Score</p>
-          <motion.p
-            key={score}
-            initial={reducedMotion ? false : { scale: 1.25 }}
-            animate={{ scale: 1 }}
-            className="text-2xl font-black font-mono tabular-nums text-white leading-tight"
-          >
-            {score}
-          </motion.p>
+        {/* Right answers first: they are what earns a level. Points are the bonus. */}
+        <div className="order-4 lg:order-3 flex items-start gap-4 sm:gap-5 text-right">
+          <div data-testid="answers-right">
+            <p className={LABEL}>Right</p>
+            <motion.p
+              key={rightCount}
+              initial={reducedMotion ? false : { scale: 1.25 }}
+              animate={{ scale: 1 }}
+              className="text-2xl font-black font-mono tabular-nums text-white leading-tight"
+            >
+              {rightCount}
+              <span className="text-base font-bold text-slate-400">/{total}</span>
+              <span className="sr-only"> answers right</span>
+            </motion.p>
+          </div>
+          <div data-testid="bonus-points">
+            <p className={LABEL}>Points</p>
+            <motion.p
+              key={score}
+              initial={reducedMotion ? false : { scale: 1.25 }}
+              animate={{ scale: 1 }}
+              className="text-2xl font-black font-mono tabular-nums text-amber-300 leading-tight"
+            >
+              {score}
+            </motion.p>
+            {bestPoints !== null && (
+              <p data-testid="best-points" className="text-[11px] font-semibold text-slate-400 leading-tight">
+                {score > bestPoints ? "New best" : `Best ${bestPoints}`}
+              </p>
+            )}
+          </div>
         </div>
 
         <div className="order-2 lg:order-4 flex items-center gap-2">
@@ -533,6 +584,7 @@ export function SoloGameShow({
             onTick={() => audio.playWheelClick()}
             onSpinStart={() => audio.playWheelWhoosh()}
             onLand={() => audio.playWheelLand()}
+            segments={SOLO_WHEEL}
             className={cn(
               "transition-[width] duration-300",
               // On a large screen the wheel is as big as the window's height
@@ -546,6 +598,15 @@ export function SoloGameShow({
             <p className="inline-flex items-center gap-1.5 rounded-full bg-amber-400/15 border border-amber-400/40 px-3 py-1 text-xs font-bold text-amber-300">
               <Zap className="w-3.5 h-3.5" aria-hidden="true" />
               Double armed: next question is worth 2×
+            </p>
+          )}
+          {hintReady && (
+            <p
+              data-testid="hint-ready"
+              className="inline-flex items-center gap-1.5 rounded-full bg-teal-400/15 border border-teal-400/40 px-3 py-1 text-xs font-bold text-teal-200"
+            >
+              <Lightbulb className="w-3.5 h-3.5" aria-hidden="true" />
+              Hint ready for your next question
             </p>
           )}
         </div>
@@ -564,7 +625,6 @@ export function SoloGameShow({
                 {/* The player stands behind a contestant podium to spin. */}
                 <Podium
                   spinning={stage === "spinning"}
-                  score={score}
                   action={
                     <button
                       onClick={spin}
@@ -609,19 +669,23 @@ export function SoloGameShow({
                   "rounded-3xl border p-6 sm:p-8 text-center space-y-5 backdrop-blur-sm",
                   segment.kind === "double"
                     ? "border-amber-400/40 bg-[#1c1606]/85"
-                    : "border-rose-400/30 bg-[#1f0a10]/85",
+                    : segment.kind === "hint"
+                      ? "border-teal-400/40 bg-[#06201d]/85"
+                      : "border-rose-400/30 bg-[#1f0a10]/85",
                 )}
               >
                 <div className="flex justify-center">
                   {segment.kind === "double" ? (
                     <Zap className="w-10 h-10 text-amber-300" aria-hidden="true" />
+                  ) : segment.kind === "hint" ? (
+                    <Lightbulb className="w-10 h-10 text-teal-300" aria-hidden="true" />
                   ) : (
                     <AlertTriangle className="w-10 h-10 text-rose-300" aria-hidden="true" />
                   )}
                 </div>
                 <div className="space-y-2">
-                  <h2 className="text-3xl font-black text-white">{hazardText(segment.kind, setbackLoss, setbackTookDouble).title}</h2>
-                  <p className="text-slate-300 max-w-md mx-auto">{hazardText(segment.kind, setbackLoss, setbackTookDouble).body}</p>
+                  <h2 className="text-3xl font-black text-white">{hazardText(segment.kind, setbackLoss).title}</h2>
+                  <p className="text-slate-300 max-w-md mx-auto">{hazardText(segment.kind, setbackLoss).body}</p>
                 </div>
                 <button
                   onClick={proceed}
@@ -682,19 +746,35 @@ export function SoloGameShow({
 
                   <h2 className="text-xl sm:text-2xl font-bold leading-snug text-white">{question.question}</h2>
 
+                  {removed && stage !== "feedback" && (
+                    <p
+                      data-testid="hint-used"
+                      className="flex items-center gap-2 rounded-xl border border-teal-400/30 bg-teal-400/10 px-3 py-2 text-sm font-semibold text-teal-100"
+                    >
+                      <Lightbulb className="w-4 h-4 shrink-0 text-teal-300" aria-hidden="true" />
+                      Your hint crossed out one wrong answer.
+                    </p>
+                  )}
+
                   <div className="grid gap-3">
                     {(question.options ?? []).map((option, i) => {
                       const isCorrect = stage === "feedback" && reveal?.correctAnswer === option;
                       const isWrongPick = stage === "feedback" && picked === option && !reveal?.correct;
+                      const isRemoved = removed === option;
                       return (
                         <button
                           key={option}
                           onClick={() => void answer(option)}
-                          disabled={stage !== "question"}
+                          disabled={stage !== "question" || isRemoved}
+                          data-removed={isRemoved || undefined}
                           className={cn(
                             "flex items-start gap-3 w-full rounded-2xl border p-4 text-left transition-colors",
                             "focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/70",
-                            stage === "question" && "border-white/10 bg-white/5 hover:border-amber-400/60 hover:bg-amber-400/5",
+                            isRemoved && "line-through decoration-2 cursor-not-allowed",
+                            stage === "question" &&
+                              (isRemoved
+                                ? "border-white/5 bg-transparent opacity-40"
+                                : "border-white/10 bg-white/5 hover:border-amber-400/60 hover:bg-amber-400/5"),
                             stage === "checking" &&
                               (picked === option
                                 ? "border-amber-400/60 bg-amber-400/10"
@@ -722,10 +802,12 @@ export function SoloGameShow({
                           </span>
                           <span className="font-medium text-white/95">
                             {option}
-                            {stage === "feedback" && (
+                            {stage === "feedback" ? (
                               <span className="sr-only">
                                 {isCorrect ? " — correct answer" : isWrongPick ? " — your answer, incorrect" : ""}
                               </span>
+                            ) : (
+                              isRemoved && <span className="sr-only"> — crossed out by your hint</span>
                             )}
                           </span>
                         </button>
@@ -865,14 +947,16 @@ export function SoloGameShow({
                       </h2>
                       <ul className="space-y-2.5 text-sm text-slate-300 leading-snug">
                         <li>
-                          <strong className="text-white">A number</strong> is what your question is worth.
+                          <strong className="text-white">Right answers</strong> are what count: they earn the level.
+                          Points are a bonus on top.
                         </li>
                         <li>
-                          <strong className="text-amber-300">Double</strong> makes your next question worth twice as much.
+                          <strong className="text-white">A number</strong> is the points your question is worth.{" "}
+                          <strong className="text-amber-300">Double</strong> makes the next one worth twice as much.
                         </li>
                         <li>
-                          <strong className="text-white">Setback</strong> costs {BANKRUPT_PENALTY} points.{" "}
-                          <strong className="text-rose-300">Lose a Turn</strong> means spin again.
+                          <strong className="text-teal-300">Hint</strong> crosses out one wrong answer on your next question.{" "}
+                          <strong className="text-white">Setback</strong> costs up to {SOLO_SETBACK_PENALTY} points.
                         </li>
                         <li>You always get to try every question. Take your time; there is no clock.</li>
                         <li>After each answer you'll see why it's right, so a miss still teaches you something.</li>
@@ -885,27 +969,25 @@ export function SoloGameShow({
 }
 
 /** What a hazard means in solo play, in the learner's terms. */
-function hazardText(
-  kind: string,
-  setbackLoss: number,
-  tookDouble: boolean,
-): { title: string; body: string } {
+function hazardText(kind: string, setbackLoss: number): { title: string; body: string } {
   if (kind === "double") {
     return { title: "Double!", body: "Your next question is worth twice the points. Spin again to see how many." };
   }
   if (kind === "bankrupt") {
-    const alsoDouble = tookDouble ? " It also cancelled your Double." : "";
     return setbackLoss > 0
       ? {
           title: `Setback: −${setbackLoss} points`,
-          body: `Bad luck, not a wrong answer. You can win them back on the next question.${alsoDouble}`,
+          body: "Bad luck, not a wrong answer. Your right answers are safe, and you can win the points back.",
         }
       : {
           title: "Setback",
-          body: `It would have cost you points, but you had none to lose.${alsoDouble || " Lucky timing."}`,
+          body: "It would have cost you points, but you had none to lose. Lucky timing.",
         };
   }
-  return { title: "Lose a Turn", body: "No question on this spin. Nothing lost; spin again." };
+  return {
+    title: "Hint!",
+    body: "One wrong answer will be crossed out on your next question. Spin again to see what it is worth.",
+  };
 }
 
 /** Standards alignment for the question just answered: student, then workforce. */

@@ -8,7 +8,7 @@ import { RoomDO } from "./room-do";
 import { GlobalDO } from "./global-do";
 import { passwordMatches } from "./auth";
 import { computeMetrics, anonymizeMetrics } from "../lib/metrics";
-import { toPublicQuestion, revealAnswer } from "../lib/quiz";
+import { toPublicQuestion, revealAnswer, hintFor } from "../lib/quiz";
 import { LIVE_LOCK_MESSAGE } from "../lib/live-lock";
 import type { Question } from "../constants";
 
@@ -155,6 +155,17 @@ api.post("/questions/check", async (c) => {
   const { locked } = await (await callDO(globalStub(c.env), "live:check", { id: question.id })).json<{ locked: boolean }>();
   if (locked) return c.json({ error: LIVE_LOCK_MESSAGE, locked: true }, 423);
   return c.json(revealAnswer(question, body.answer));
+});
+
+// A solo-practice hint: one wrong option to cross out. Under the same lock as
+// grading, so it gives nothing away about a question on screen in class.
+api.post("/questions/hint", async (c) => {
+  const body = await c.req.json().catch(() => ({}) as any);
+  const question = (await fullBank(c.env)).find((q) => q.id === body.questionId);
+  if (!question) return c.json({ error: "Question not found." }, 404);
+  const { locked } = await (await callDO(globalStub(c.env), "live:check", { id: question.id })).json<{ locked: boolean }>();
+  if (locked) return c.json({ error: LIVE_LOCK_MESSAGE, locked: true }, 423);
+  return c.json(hintFor(question));
 });
 
 // Restore the built-in bank. The built-in questions live on the server only,

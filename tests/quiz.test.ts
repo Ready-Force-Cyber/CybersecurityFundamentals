@@ -3,6 +3,7 @@ import {
   toPublicQuestion,
   gradeAnswer,
   revealAnswer,
+  hintFor,
   selectQuizQuestions,
   scoreQuizAnswer,
   seededRng,
@@ -173,5 +174,40 @@ describe("shuffled", () => {
     const out = shuffled(input, seededRng("s"));
     expect([...out].sort()).toEqual(input);
     expect(input).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+});
+
+// A solo-practice hint crosses out one wrong option. It must never point at
+// the right answer, and asking twice must not narrow the choice any further.
+describe("hintFor", () => {
+  it("removes a wrong option, never the right one, for every question in the bank", () => {
+    for (const q of CYBER_QUESTIONS) {
+      const { remove } = hintFor(q);
+      expect(remove, q.id).not.toBeNull();
+      expect(q.options).toContain(remove);
+      expect(gradeAnswer(q, remove), q.id).toBe(false);
+    }
+  });
+
+  it("gives the same hint every time for a question", () => {
+    for (const q of CYBER_QUESTIONS.slice(0, 10)) {
+      const first = hintFor(q).remove;
+      for (let i = 0; i < 5; i++) expect(hintFor(q).remove).toBe(first);
+      // The order the options arrive in does not change it either.
+      expect(hintFor({ ...q, options: [...q.options].reverse() }).remove).toBe(first);
+    }
+  });
+
+  it("gives no hint when crossing one out would give the answer away", () => {
+    const q = CYBER_QUESTIONS[0];
+    const twoOptions = { ...q, options: [q.correctAnswer, "Something else"] };
+    expect(hintFor(twoOptions)).toEqual({ remove: null });
+  });
+
+  it("gives no hint for a broken question, and does not crash", () => {
+    const q = CYBER_QUESTIONS[0];
+    expect(hintFor({ ...q, options: undefined } as any)).toEqual({ remove: null });
+    expect(hintFor({ ...q, correctAnswer: "Not one of the options" })).toEqual({ remove: null });
+    expect(hintFor({ ...q, correctAnswer: undefined } as any)).toEqual({ remove: null });
   });
 });

@@ -7,6 +7,9 @@ import {
   BANKRUPT_PENALTY,
   DEFAULT_ROUNDS,
   SOLO_PLAYER_ID,
+  SOLO_WHEEL,
+  SOLO_SETBACK_PENALTY,
+  applySoloSpin,
   createSoloGameShowState,
   soloContinue,
   isGameOver,
@@ -489,5 +492,62 @@ describe("solo play", () => {
     s = soloContinue(s, 0);
     expect(soloContinue(s, 5)).toEqual(s);
     expect(applySpin(s, seg("p900"), "q2")).toEqual(s);
+  });
+});
+
+// The solo wheel: a Hint where the class wheel has "Lose a Turn", and a
+// Setback that cannot undo a learner's right answers.
+describe("solo wheel", () => {
+  const solo = (id: string) => SOLO_WHEEL.find((s) => s.id === id)!;
+
+  it("is the class wheel with the Lose a Turn segment turned into a Hint", () => {
+    expect(SOLO_WHEEL).toHaveLength(WHEEL.length);
+    expect(SOLO_WHEEL.some((s) => s.kind === "lose_turn")).toBe(false);
+    SOLO_WHEEL.forEach((s, i) => {
+      if (WHEEL[i].kind === "lose_turn") expect(s).toMatchObject({ kind: "hint", label: "Hint", value: 0 });
+      else expect(s).toEqual(WHEEL[i]);
+    });
+    // The class wheel is untouched.
+    expect(WHEEL.some((s) => s.kind === "hint")).toBe(false);
+  });
+
+  it("spins the wheel it is given", () => {
+    const hintIndex = SOLO_WHEEL.findIndex((s) => s.kind === "hint");
+    const rng = () => (hintIndex + 0.5) / SOLO_WHEEL.length;
+    expect(spinWheel(rng, SOLO_WHEEL).kind).toBe("hint");
+    expect(spinWheel(rng).kind).toBe("lose_turn");
+  });
+
+  it("treats a Hint as a spin with no question and no change to the score", () => {
+    let s = applyAnswer(applySoloSpin(createSoloGameShowState(), solo("p700"), "q1"), true);
+    s = applySoloSpin(soloContinue(s, 2), solo("hint1"), null);
+    expect(s.phase).toBe("resolved");
+    expect(s.questionId).toBeNull();
+    expect(s.teams[0].score).toBe(700);
+  });
+
+  it("costs less for a Setback than the class game, and never goes below zero", () => {
+    expect(SOLO_SETBACK_PENALTY).toBeLessThan(BANKRUPT_PENALTY);
+    let s = applyAnswer(applySoloSpin(createSoloGameShowState(), solo("p700"), "q1"), true);
+    s = applySoloSpin(soloContinue(s, 2), solo("bankrupt1"), null);
+    expect(s.teams[0].score).toBe(700 - SOLO_SETBACK_PENALTY);
+    expect(s.phase).toBe("resolved");
+
+    const empty = applySoloSpin(createSoloGameShowState(), solo("bankrupt1"), null);
+    expect(empty.teams[0].score).toBe(0);
+  });
+
+  it("leaves an armed Double alone on a Setback", () => {
+    let s = applySoloSpin(createSoloGameShowState(), solo("double1"), null);
+    s = applySoloSpin(soloContinue(s, 3), solo("bankrupt1"), null);
+    expect(s.doubleNext).toBe(true);
+    s = applySoloSpin(soloContinue(s, 3), solo("p500"), "q1");
+    expect(applyAnswer(s, true).teams[0].score).toBe(1000);
+  });
+
+  it("scores points and Double exactly as the class game does", () => {
+    const state = createSoloGameShowState();
+    expect(applySoloSpin(state, solo("p400"), "q1")).toEqual(applySpin(state, solo("p400"), "q1"));
+    expect(applySoloSpin(state, solo("double1"), null)).toEqual(applySpin(state, solo("double1"), null));
   });
 });
