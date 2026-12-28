@@ -54,6 +54,10 @@ export interface SoloHistoryEntry {
   correct: boolean;
   /** Seconds from the question appearing to the answer being chosen. */
   timeTaken: number;
+  /** The option chosen, and what the server revealed, for the review afterwards. */
+  picked?: string;
+  correctAnswer?: string;
+  explanation?: string;
 }
 
 export interface SoloGameShowProps {
@@ -293,6 +297,9 @@ export function SoloGameShow({
         question,
         correct: res.correct,
         timeTaken: Math.max(0, Math.round((Date.now() - shownAt.current) / 1000)),
+        picked: option,
+        correctAnswer: res.correctAnswer,
+        explanation: res.explanation,
       });
       setResults((r) => [...r, res.correct]);
       setReveal(res);

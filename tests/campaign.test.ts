@@ -6,6 +6,7 @@ import {
   nextConceptId,
   roundGoals,
   goalSentence,
+  roundOutcome,
   type LevelProgress,
   type AttemptEntry,
 } from "../src/lib/campaign";
@@ -269,5 +270,81 @@ describe("roundGoals and goalSentence", () => {
 
   it("has nothing to say when the round earns nothing", () => {
     expect(goalSentence([], label)).toBeNull();
+  });
+});
+
+// What a finished round has to show for itself. Confetti is for something
+// earned, so a round with most answers wrong ends quietly.
+describe("roundOutcome", () => {
+  const level = (mastered: number, total = 3): LevelProgress => ({
+    total,
+    mastered,
+    needed: Math.ceil((total * CAMPAIGN_PASS_THRESHOLD) / 100),
+    earned: total > 0 && mastered >= Math.ceil((total * CAMPAIGN_PASS_THRESHOLD) / 100),
+  });
+  const levels = (easy: number, medium: number, hard: number) => ({
+    easy: level(easy),
+    medium: level(medium),
+    hard: level(hard),
+  });
+  const round = (difficulty: string, ...marks: boolean[]) => marks.map((correct) => ({ question: { difficulty }, correct }));
+
+  it("counts the answers and names the levels played, easiest first", () => {
+    const out = roundOutcome({ history: [...round("hard", true, false), ...round("easy", true)] });
+    expect(out).toMatchObject({ correct: 2, total: 3, levelsPlayed: ["easy", "hard"] });
+  });
+
+  it("does not celebrate a round that earned nothing", () => {
+    const out = roundOutcome({
+      history: round("hard", true, false, false),
+      before: levels(3, 3, 0),
+      after: levels(3, 3, 1),
+      points: 500,
+      previousBest: null,
+    });
+    expect(out.newLevels).toEqual([]);
+    expect(out.newBest).toBe(false);
+    expect(out.celebrate).toBe(false);
+  });
+
+  it("celebrates a level earned by this round, and only that level", () => {
+    const out = roundOutcome({
+      history: round("hard", true, true, true),
+      before: levels(3, 3, 0),
+      after: levels(3, 3, 3),
+    });
+    expect(out.newLevels).toEqual(["hard"]);
+    expect(out.celebrate).toBe(true);
+  });
+
+  it("celebrates a level finished off by a retry, even with one answer in the round", () => {
+    const out = roundOutcome({ history: round("easy", true), before: levels(2, 0, 0), after: levels(3, 0, 0) });
+    expect(out.newLevels).toEqual(["easy"]);
+    expect(out.celebrate).toBe(true);
+  });
+
+  it("celebrates a new best, but not a first score or an equal one", () => {
+    const history = round("easy", true, false, false);
+    const base = { history, before: levels(3, 0, 0), after: levels(3, 0, 0) };
+    expect(roundOutcome({ ...base, points: 900, previousBest: 800 })).toMatchObject({ newBest: true, celebrate: true });
+    expect(roundOutcome({ ...base, points: 800, previousBest: 800 })).toMatchObject({ newBest: false, celebrate: false });
+    expect(roundOutcome({ ...base, points: 900, previousBest: null })).toMatchObject({ newBest: false, celebrate: false });
+    expect(roundOutcome({ ...base, points: null, previousBest: 100 })).toMatchObject({ newBest: false, celebrate: false });
+  });
+
+  it("celebrates a round at or above the pass mark when there are no levels to earn", () => {
+    expect(roundOutcome({ history: round("easy", true, true, true, true, false) }).celebrate).toBe(true);
+    expect(roundOutcome({ history: round("easy", true, true, true, false, false) }).celebrate).toBe(false);
+  });
+
+  it("has nothing to celebrate in an empty round", () => {
+    expect(roundOutcome({ history: [] })).toEqual({
+      correct: 0,
+      total: 0,
+      levelsPlayed: [],
+      newLevels: [],
+      newBest: false,
+      celebrate: false,
+    });
   });
 });

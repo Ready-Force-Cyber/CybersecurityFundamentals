@@ -225,3 +225,43 @@ export function goalSentence(goals: RoundGoal[], labelOf: (level: SkillLevel) =>
     ? `Get ${g.needed} right to earn the ${label} level.`
     : `Get ${g.needed - g.mastered} more right to earn the ${label} level.`;
 }
+
+// ---- How a finished round went ------------------------------------------------
+
+export interface RoundOutcome {
+  /** Right answers, and questions answered, in this round. */
+  correct: number;
+  total: number;
+  /** The levels this round played, easiest first. */
+  levelsPlayed: SkillLevel[];
+  /** Levels earned by this round that were not earned before it. */
+  newLevels: SkillLevel[];
+  /** A points total above the learner's previous best for the skill. */
+  newBest: boolean;
+  /**
+   * Whether the round has something to celebrate: a level earned, a new best,
+   * or a score at or above the pass mark. A round with none of these still
+   * ends kindly, but without confetti: cheering a miss tells the learner
+   * nothing, and makes the cheer worth less when they do earn it.
+   */
+  celebrate: boolean;
+}
+
+/** Sum up a finished solo round. `before` and `after` are left out for a round that earns no levels. */
+export function roundOutcome(input: {
+  history: { question?: { difficulty?: string } | null; correct: boolean }[];
+  before?: Record<SkillLevel, LevelProgress> | null;
+  after?: Record<SkillLevel, LevelProgress> | null;
+  /** Game-show points for a full mission; left out for a retry, which sets no best. */
+  points?: number | null;
+  previousBest?: number | null;
+}): RoundOutcome {
+  const { history, before, after, points, previousBest } = input;
+  const total = history.length;
+  const correct = history.filter((h) => h.correct).length;
+  const levelsPlayed = SKILL_LEVELS.filter((level) => history.some((h) => h.question?.difficulty === level));
+  const newLevels = before && after ? SKILL_LEVELS.filter((level) => after[level].earned && !before[level].earned) : [];
+  const newBest = typeof points === "number" && typeof previousBest === "number" && points > previousBest;
+  const passed = total > 0 && correct * 100 >= total * CAMPAIGN_PASS_THRESHOLD;
+  return { correct, total, levelsPlayed, newLevels, newBest, celebrate: newLevels.length > 0 || newBest || passed };
+}

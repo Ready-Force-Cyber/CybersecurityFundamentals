@@ -49,8 +49,11 @@ import {
   skillProgress,
   asComplete,
   correctQuestionIds,
+  roundOutcome,
   SKILL_LEVELS,
+  type RoundOutcome,
 } from "./lib/campaign";
+import { DIFFICULTY_THEMES } from "./lib/difficulty-theme";
 import { parseStatsBook, recordRound, type StatsBook } from "./lib/skill-stats";
 import { seededRng } from "./lib/quiz";
 import { learnerStandardTags, standardsCoverage } from "./lib/standards";
@@ -64,6 +67,7 @@ import { InstructorSignIn } from "./components/InstructorSignIn";
 import { SiteHeader } from "./components/SiteHeader";
 import { WinnersPodium } from "./components/WinnersPodium";
 import { QuizReview } from "./components/QuizReview";
+import { SoloReview } from "./components/SoloReview";
 import { lobbyMusic } from "./lib/lobby-music";
 import { HostPanel } from "./components/admin/HostPanel";
 import { SessionsPanel } from "./components/admin/SessionsPanel";
@@ -177,7 +181,16 @@ export default function App() {
   const [showExplanation, setShowExplanation] = useState(false);
   const [isCorrect, setIsCorrect] = useState<boolean | null>(null);
   const [gameHistory, setGameHistory] = useState<
-    { question: Question; correct: boolean; timeTaken: number }[]
+    {
+      question: Question;
+      correct: boolean;
+      timeTaken: number;
+      // Solo rounds also keep what was chosen and what the server revealed,
+      // for the answer review on the results screen. Not saved anywhere.
+      picked?: string;
+      correctAnswer?: string;
+      explanation?: string;
+    }[]
   >([]);
   const [guestName, setGuestName] = useState("");
   const [guestRoomId, setGuestRoomId] = useState("");
@@ -283,8 +296,12 @@ export default function App() {
   const hostPacedMode = roomData?.mode === "gameshow" || roomData?.mode === "closecall";
 
   /** Screens that show the game-show stage rather than the cyber background. */
+  // A solo round's results stay on the stage the round was played on, so the
+  // learner is not dropped into a different-looking page for the review.
+  const isSoloResults = gameState === "results" && !roomId;
   const isGameShowScreen =
     (gameState === "playing" && !inLiveQuiz) ||
+    isSoloResults ||
     gameState === "gameshow_play" ||
     gameState === "closecall_play" ||
     (gameState === "hosting" && hostPacedMode && roomData?.status === "started");
@@ -929,9 +946,17 @@ export default function App() {
     setAllRooms((prev) => prev.filter((r) => r.id !== code));
   };
 
-  /** End of a round: show the results screen. */
-  const finishRound = () => {
+  /**
+   * End of a round: show the results screen. The fanfare and confetti are for
+   * a round with something to celebrate; a solo round that earned nothing yet
+   * passes `false` and ends on a quiet note instead.
+   */
+  const finishRound = (celebrate = true) => {
     setGameState("results");
+    if (!celebrate) {
+      audio.playRoundOver();
+      return;
+    }
     audio.playEnd();
     if (!prefersReducedMotion) {
       confetti({
@@ -1272,9 +1297,9 @@ export default function App() {
     const pFastest = pCorrect.length > 0 ? Math.min(...pCorrect.map(h => h.timeTaken)) : null;
 
     if (pAccuracy === 100) {
-        badges.push({ name: 'Perfect Operator', icon: Target, color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' });
+        badges.push({ name: 'Perfect Score', icon: Target, color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' });
     } else if (pAccuracy >= 80) {
-        badges.push({ name: 'Elite Hacker', icon: Star, color: 'text-blue-400 bg-blue-500/10 border-blue-500/20' });
+        badges.push({ name: 'Top Defender', icon: Star, color: 'text-blue-400 bg-blue-500/10 border-blue-500/20' });
     }
 
     if (pFastest !== null && pFastest <= 5) {
@@ -1307,6 +1332,8 @@ export default function App() {
   // complete, and the next one opens, once every level of it is earned.
   // The round's score is recorded once, even if this effect runs again.
   const recordedRound = useRef<unknown>(null);
+  /** The solo round just finished: answers right, levels earned by it, whether to cheer. */
+  const [roundResult, setRoundResult] = useState<RoundOutcome | null>(null);
   /** The mission just finished: its points, and the best before it. */
   const [roundPoints, setRoundPoints] = useState<{ points: number; previousBest: number | null } | null>(null);
   useEffect(() => {
@@ -1334,6 +1361,149 @@ export default function App() {
     // Runs once per finished round; the saved list it updates is read, not watched.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameState, gameHistory, activeCampaignConcept, bankQuestions]);
+
+  // ---- Results screen pieces ----------------------------------------------
+  // A solo round leads with these (the result, then the next step); a class
+  // session keeps its way out at the bottom, under the leaderboard.
+
+  // Small labels on the results screen: the game show's on a solo round, the
+  // class quiz's own on a class session.
+  const resultLabel = roomId
+    ? "text-slate-500 uppercase text-[10px] font-mono tracking-widest mb-1"
+    : "text-xs font-bold uppercase tracking-[0.16em] text-slate-400 mb-1";
+
+  const resultTile = cn(
+    "p-6 border flex flex-col items-center justify-center text-center",
+    roomId ? "bg-black/40 rounded-3xl border-white/5" : "bg-white/5 rounded-2xl border-white/10",
+  );
+
+  /** Where the learner stands in the skill after this mission. */
+  const renderCampaignOutcome = () => (
+    <>
+      {activeCampaignConcept && campaignProgress && (
+        <div
+          data-testid="campaign-outcome"
+          className={cn(
+            // A solid card, like the game's: the stage lights stay behind it.
+            "rounded-2xl border p-5 sm:p-6 text-center space-y-3 bg-slate-950/80 backdrop-blur-sm",
+            campaignProgress.complete ? "border-emerald-400/50" : "border-amber-400/40",
+          )}
+        >
+          {/* Which skill and level this was, and the score in the game's own words. */}
+          <div className="space-y-1">
+            <p data-testid="outcome-mission" className="text-xs font-bold uppercase tracking-[0.16em] text-amber-300">
+              {CONCEPTS.find((c) => c.id === activeCampaignConcept)?.name}
+              {" · "}
+              {retryQuestions
+                ? "Retry of missed questions"
+                : roundResult && roundResult.levelsPlayed.length === 1
+                  ? `${DIFFICULTY_THEMES[roundResult.levelsPlayed[0]].label} level`
+                  : "Mixed levels"}
+            </p>
+            {roundResult && roundResult.total > 0 && (
+              <p data-testid="outcome-score" className="text-3xl font-black text-white">
+                {roundResult.correct} of {roundResult.total} right
+              </p>
+            )}
+          </div>
+          <ul className="flex flex-wrap justify-center gap-2" aria-label="Where you stand on each level of this skill">
+            {SKILL_LEVELS.filter((level) => campaignProgress.levels[level].total > 0).map((level) => {
+              const progress = campaignProgress.levels[level];
+              const justEarned = !!roundResult?.newLevels.includes(level);
+              return (
+                <li
+                  key={level}
+                  data-testid={`outcome-level-${level}`}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-sm",
+                    progress.earned
+                      ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-200"
+                      : "bg-white/5 border-white/15 text-slate-200",
+                  )}
+                >
+                  {progress.earned ? <CheckCircle2 className="w-4 h-4 text-emerald-300" aria-hidden="true" /> : null}
+                  <span className="font-bold">{DIFFICULTY_THEMES[level].label}:</span>
+                  <span>
+                    {progress.earned
+                      ? justEarned
+                        ? "earned just now"
+                        : "earned"
+                      : `${progress.mastered} of ${progress.total} right${
+                          progress.needed < progress.total ? `, ${progress.needed} needed` : ""
+                        }`}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          {roundPoints && (
+            <p data-testid="round-points" className="text-sm text-slate-300">
+              Bonus points this mission:{" "}
+              <strong className="font-mono text-amber-300">{roundPoints.points}</strong>.{" "}
+              {roundPoints.previousBest === null
+                ? "That is your first score to beat for this skill."
+                : roundPoints.points > roundPoints.previousBest
+                  ? `A new personal best (it was ${roundPoints.previousBest}).`
+                  : `Your best for this skill is ${roundPoints.previousBest}.`}
+            </p>
+          )}
+          {campaignProgress.complete ? (
+            <p className="font-bold text-emerald-400">
+              Skill complete: every level earned.{" "}
+              {nextConceptId(CONCEPTS, activeCampaignConcept)
+                ? `${CONCEPTS.find((c) => c.id === nextConceptId(CONCEPTS, activeCampaignConcept))?.name} is now open.`
+                : "You have finished the whole path. Your certificate is waiting on the skills map."}
+            </p>
+          ) : (
+            <p className="font-bold text-amber-400">
+              {roundResult && roundResult.newLevels.length > 0 && (
+                <span className="text-emerald-300">
+                  {roundResult.newLevels.map((level) => DIFFICULTY_THEMES[level].label).join(" and ")}{" "}
+                  {roundResult.newLevels.length === 1 ? "level" : "levels"} earned.{" "}
+                </span>
+              )}
+              {campaignProgress.earnedCount} of {campaignProgress.available} levels earned.{" "}
+              {campaignMissed.length > 0
+                ? "Read the explanations below, then retry the questions you missed."
+                : "Head back to the map to play the next level."}{" "}
+              Earn every level to complete this skill and open the next one.
+            </p>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  /** Retry what was missed, or go back. */
+  const renderResultButtons = () => (
+    <div className="flex flex-col sm:flex-row gap-4">
+      {activeCampaignConcept &&
+        campaignProgress &&
+        !campaignProgress.complete &&
+        campaignMissed.length > 0 && (
+          <motion.button
+            whileHover={{ scale: 1.02 }}
+            whileTap={{ scale: 0.98 }}
+            onClick={handleRetryMissed}
+            className="flex-1 py-5 bg-amber-500 text-black font-bold rounded-2xl hover:bg-amber-400 transition-all flex items-center justify-center gap-2"
+          >
+            <RotateCcw className="w-5 h-5" />
+            {campaignMissed.length === 1 ? "Retry the 1 missed question" : `Retry the ${campaignMissed.length} missed questions`}
+          </motion.button>
+        )}
+      <motion.button
+        whileHover={{ scale: 1.02 }}
+        whileTap={{ scale: 0.98 }}
+        // A solo mission goes back to the map; a student in a live
+        // session leaves it and goes home (never the instructor console).
+        onClick={activeCampaignConcept ? () => setGameState("campaign") : handleExitGame}
+        className="flex-1 py-5 bg-white text-black font-bold rounded-2xl hover:bg-slate-200 transition-all flex items-center justify-center gap-2"
+      >
+        {activeCampaignConcept ? <MapIcon className="w-5 h-5" /> : <Home className="w-5 h-5" />}
+        {activeCampaignConcept ? "Back to the skills map" : "Back to home"}
+      </motion.button>
+    </div>
+  );
 
   return (
     // reducedMotion="user" makes every motion component below respect the OS
@@ -2613,7 +2783,20 @@ export default function App() {
                 onFinish={({ score: finalScore, history }) => {
                   setScore(finalScore);
                   setGameHistory(history);
-                  finishRound();
+                  // Sum the round up now, while the progress from before it
+                  // is still what is saved.
+                  const concept = activeCampaignConcept;
+                  const outcome = roundOutcome({
+                    history,
+                    before: concept ? progressFor(concept, masteredQuestions).levels : null,
+                    after: concept
+                      ? progressFor(concept, [...masteredQuestions, ...correctQuestionIds(history)]).levels
+                      : null,
+                    points: concept && !retryQuestions ? finalScore : null,
+                    previousBest: concept ? (skillStats[concept]?.bestPoints ?? null) : null,
+                  });
+                  setRoundResult(outcome);
+                  finishRound(outcome.celebrate);
                 }}
                 onExit={handleExitGame}
                 reducedMotion={!!prefersReducedMotion}
@@ -2677,7 +2860,7 @@ export default function App() {
                   : [
                       {
                         uid: user?.uid || "solo",
-                        name: user?.displayName || guestName || "Solo Agent",
+                        name: user?.displayName || guestName || "You",
                         score,
                       },
                     ]
@@ -3072,13 +3255,38 @@ export default function App() {
               className="flex-1 flex flex-col space-y-10 py-4"
             >
               <div className="text-center space-y-2">
-                <h2 className="text-4xl font-bold tracking-tight">
-                  OPERATIONAL DEBRIEF
+                {/* Plain titles, in the words the rest of the site uses. */}
+                <h2
+                  data-testid="results-title"
+                  className={cn("text-4xl tracking-tight", roomId ? "font-bold" : "font-black text-white")}
+                >
+                  {roomId ? "Session results" : activeCampaignConcept ? "Mission results" : "Challenge results"}
                 </h2>
-                <p className="text-slate-500 uppercase text-xs font-mono tracking-widest">
-                  Real-time Session Leaderboard
-                </p>
+                {roomId && (
+                  <p className="text-slate-500 uppercase text-xs font-mono tracking-widest">Class leaderboard</p>
+                )}
               </div>
+
+              {/* Solo: the result and the next step come first, then the
+                  questions to go over. The numbers are further down. */}
+              {!roomId && (
+                <>
+                  {renderCampaignOutcome()}
+                  {!activeCampaignConcept && gameHistory.length > 0 && (
+                    <p
+                      data-testid="round-summary"
+                      className="rounded-2xl border border-white/10 bg-slate-950/80 backdrop-blur-sm p-5 text-center font-bold text-slate-100"
+                    >
+                      {gameHistory.filter((h) => h.correct).length} of {gameHistory.length} right.{" "}
+                      <span className="font-normal text-slate-300">
+                        Bonus points: <strong className="font-mono text-amber-300">{score}</strong>.
+                      </span>
+                    </p>
+                  )}
+                  {renderResultButtons()}
+                  <SoloReview history={gameHistory} />
+                </>
+              )}
 
               {/* Live quiz: the top three appear once the whole session is over,
                   so early finishers see the final podium, not a partial one. */}
@@ -3101,35 +3309,50 @@ export default function App() {
                 )
               )}
 
-              <div className="grid lg:grid-cols-2 gap-8">
+              <div className={cn("grid gap-8", roomId && "lg:grid-cols-2")}>
                 {/* Personal Stats Overview */}
-                <div className="bg-white/5 border border-white/10 rounded-[2.5rem] p-8 flex flex-col gap-6">
-                  <h3 className="text-xl font-bold text-slate-300">
-                    Agent Performance Data
+                <div
+                  className={cn(
+                    "border border-white/10 flex flex-col gap-6",
+                    roomId ? "bg-white/5 rounded-[2.5rem] p-8" : "bg-slate-950/80 backdrop-blur-sm rounded-2xl p-5 sm:p-7",
+                  )}
+                >
+                  <h3 className={cn("text-xl font-bold", roomId ? "text-slate-300" : "text-white")}>
+                    Your numbers
                   </h3>
 
                   <div className="grid grid-cols-2 gap-4">
-                    <div className="p-6 bg-black/40 rounded-3xl border border-white/5 flex flex-col items-center justify-center text-center">
-                      <p className="text-slate-500 uppercase text-[10px] font-mono tracking-widest mb-1">
-                        Accuracy
+                    <div className={resultTile}>
+                      {/* Solo counts answers the way the game does ("1 of 3"); a
+                          class quiz keeps its percentage. */}
+                      <p className={resultLabel}>
+                        {roomId ? "Accuracy" : "Answers right"}
                       </p>
-                      <p className="text-3xl font-bold text-white">
-                        {accuracy}%
+                      <p data-testid="stat-right" className="text-3xl font-bold text-white">
+                        {roomId
+                          ? `${accuracy}%`
+                          : `${gameHistory.filter((h) => h.correct).length} of ${gameHistory.length}`}
                       </p>
                     </div>
-                    <div className="p-6 bg-black/40 rounded-3xl border border-white/5 flex flex-col items-center justify-center text-center">
-                      <p className="text-slate-500 uppercase text-[10px] font-mono tracking-widest mb-1">
-                        Fastest Hack
+                    {/* A class quiz is timed, so its fastest right answer is a
+                        fair thing to show. Solo play has no clock and tells the
+                        learner to take their time, so it shows the points. */}
+                    <div className={resultTile}>
+                      <p className={resultLabel}>
+                        {roomId ? "Fastest right answer" : "Bonus points"}
                       </p>
-                      <p className="text-3xl font-bold text-white">
-                        {fastestTime}s
+                      <p
+                        data-testid="stat-second"
+                        className={cn("text-3xl font-bold", roomId ? "text-white" : "font-mono tabular-nums text-amber-300")}
+                      >
+                        {roomId ? (typeof fastestTime === "number" ? `${fastestTime}s` : "-") : score}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex-1 mt-4">
-                    <p className="text-slate-500 uppercase text-[10px] font-mono tracking-widest mb-4">
-                      Clearance Breakdown
+                    <p className={cn(resultLabel, "mb-4")}>
+                      By level
                     </p>
                     <div className="space-y-3">
                       {["easy", "medium", "hard", "boss"].map((diff) => {
@@ -3145,7 +3368,12 @@ export default function App() {
                             key={diff}
                             className="flex justify-between items-center text-sm"
                           >
-                            <span className="font-mono uppercase text-slate-400 min-w-[60px]">
+                            <span
+                              className={cn(
+                                "min-w-[60px]",
+                                roomId ? "font-mono uppercase text-slate-400" : "font-bold capitalize text-slate-200",
+                              )}
+                            >
                               {diff}
                             </span>
                             <div className="flex items-center gap-3 w-2/3">
@@ -3170,15 +3398,19 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* A leaderboard needs other players: a solo round has none, and
+                    its points are in the result at the top. */}
+                {roomId && (
+                <>
                 {/* On wide screens the leaderboard scrolls inside its box, beside
                     the stats. On phones it simply grows with the page, so there's
                     no scroll box inside a scrolling page. */}
                 <div className="bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden flex flex-col lg:max-h-[60vh]">
                   <div className="p-6 border-b border-white/10 bg-white/5">
                     <div className="grid grid-cols-12 gap-4 text-xs font-mono text-slate-500 uppercase tracking-widest">
-                      <div className="col-span-1">Pos</div>
-                      <div className="col-span-7">Agent</div>
-                      <div className="col-span-4 text-right">Combat Score</div>
+                      <div className="col-span-1">Place</div>
+                      <div className="col-span-7">Player</div>
+                      <div className="col-span-4 text-right">Score</div>
                     </div>
                   </div>
                   <div className="flex-1 lg:overflow-y-auto custom-scrollbar p-6 space-y-3">
@@ -3187,7 +3419,7 @@ export default function App() {
                       : [
                           {
                             uid: user?.uid || "solo",
-                            name: user?.displayName || guestName || "Solo Agent",
+                            name: user?.displayName || guestName || "You",
                             score,
                           },
                         ]
@@ -3218,7 +3450,7 @@ export default function App() {
                                 {p.name.charAt(0)}
                               </div>
                               <span className="truncate">
-                                {p.name} {p.uid === user?.uid && "(YOU)"}
+                                {p.name} {p.uid === user?.uid && "(you)"}
                               </span>
                             </div>
                             <div className="col-span-4 text-right font-mono font-bold text-emerald-500 flex items-center justify-end gap-2">
@@ -3242,97 +3474,14 @@ export default function App() {
                       )})}
                   </div>
                 </div>
+                </>
+                )}
               </div>
 
-              {/* Campaign outcome: tell the learner where they stand and, if
-                  they fell short, let them retry just the items they missed. */}
-              {activeCampaignConcept && campaignProgress && (
-                <div
-                  data-testid="campaign-outcome"
-                  className={cn(
-                    "rounded-2xl border p-5 text-center space-y-3",
-                    campaignProgress.complete
-                      ? "bg-emerald-500/10 border-emerald-500/30"
-                      : "bg-amber-500/10 border-amber-500/30",
-                  )}
-                >
-                  <ul className="flex flex-wrap justify-center gap-2" aria-label="Levels earned in this skill">
-                    {SKILL_LEVELS.filter((level) => campaignProgress.levels[level].total > 0).map((level) => {
-                      const earned = campaignProgress.levels[level].earned;
-                      return (
-                        <li
-                          key={level}
-                          className={cn(
-                            "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-bold uppercase tracking-wider",
-                            earned
-                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
-                              : "bg-white/5 border-white/15 text-slate-400",
-                          )}
-                        >
-                          {earned ? <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> : null}
-                          {level}
-                          <span className="sr-only">{earned ? " earned" : " not earned yet"}</span>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {roundPoints && (
-                    <p data-testid="round-points" className="text-sm text-slate-300">
-                      Bonus points this mission:{" "}
-                      <strong className="font-mono text-amber-300">{roundPoints.points}</strong>.{" "}
-                      {roundPoints.previousBest === null
-                        ? "That is your first score to beat for this skill."
-                        : roundPoints.points > roundPoints.previousBest
-                          ? `A new personal best (it was ${roundPoints.previousBest}).`
-                          : `Your best for this skill is ${roundPoints.previousBest}.`}
-                    </p>
-                  )}
-                  {campaignProgress.complete ? (
-                    <p className="font-bold text-emerald-400">
-                      Skill complete: every level earned.{" "}
-                      {nextConceptId(CONCEPTS, activeCampaignConcept)
-                        ? `${CONCEPTS.find((c) => c.id === nextConceptId(CONCEPTS, activeCampaignConcept))?.name} is now open.`
-                        : "You have finished the whole path. Your certificate is waiting on the skills map."}
-                    </p>
-                  ) : (
-                    <p className="font-bold text-amber-400">
-                      {campaignProgress.earnedCount} of {campaignProgress.available} levels earned.{" "}
-                      {campaignMissed.length > 0
-                        ? "Read the explanations above, then retry the questions you missed."
-                        : "Head back to the map to play the next level."}{" "}
-                      Earn every level to complete this skill and open the next one.
-                    </p>
-                  )}
-                </div>
-              )}
-
-              <div className="flex flex-col sm:flex-row gap-4 mt-8">
-                {activeCampaignConcept &&
-                  campaignProgress &&
-                  !campaignProgress.complete &&
-                  campaignMissed.length > 0 && (
-                    <motion.button
-                      whileHover={{ scale: 1.02 }}
-                      whileTap={{ scale: 0.98 }}
-                      onClick={handleRetryMissed}
-                      className="flex-1 py-5 bg-amber-500 text-black font-bold rounded-2xl hover:bg-amber-400 transition-all flex items-center justify-center gap-2"
-                    >
-                      <RotateCcw className="w-5 h-5" />
-                      RETRY {campaignMissed.length} MISSED
-                    </motion.button>
-                  )}
-                <motion.button
-                  whileHover={{ scale: 1.02 }}
-                  whileTap={{ scale: 0.98 }}
-                  // A solo mission goes back to the map; a student in a live
-                  // session leaves it and goes home (never the instructor console).
-                  onClick={activeCampaignConcept ? () => setGameState("campaign") : handleExitGame}
-                  className="flex-1 py-5 bg-white text-black font-bold rounded-2xl hover:bg-slate-200 transition-all flex items-center justify-center gap-2"
-                >
-                  {activeCampaignConcept ? <MapIcon className="w-5 h-5" /> : <Home className="w-5 h-5" />}
-                  {activeCampaignConcept ? "RETURN TO CAMPAIGN" : "BACK TO HOME"}
-                </motion.button>
-              </div>
+              {/* A class session ends with the way out at the bottom, under the
+                  leaderboard. A solo round has it at the top (see above), and
+                  again here when there were explanations to read on the way. */}
+              {(roomId || gameHistory.some((h) => !h.correct)) && renderResultButtons()}
             </motion.div>
           )}
 

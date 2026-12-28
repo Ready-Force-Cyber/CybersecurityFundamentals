@@ -175,6 +175,15 @@ class AudioController {
   }
 
   /**
+   * The end of a round with nothing to cheer yet: two soft notes that say
+   * "done", without the fanfare. Kept gentle on purpose; it is not a buzzer.
+   */
+  playRoundOver() {
+    this.playTone(392, 'sine', 0.22, 0.05); // G4
+    setTimeout(() => this.playTone(523.25, 'sine', 0.45, 0.05), 160); // C5
+  }
+
+  /**
    * The winners' podium: a short brass-style fanfare ("da-da-da DAAA ...")
    * that lands on a big C major chord with a sparkle, then applause.
    */
