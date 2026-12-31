@@ -7,9 +7,6 @@ const FRONT = "polygon(0 0, 100% 0, 93% 100%, 7% 100%)";
 interface PodiumProps {
   /** The wheel is spinning: lights chase faster and the glow brightens. */
   spinning: boolean;
-  score: number;
-  /** What the contestant's name plate says. */
-  name?: string;
   /** The podium's screen: the heading and a line of text. */
   children: ReactNode;
   /** The big button on the front of the podium. */
@@ -19,12 +16,13 @@ interface PodiumProps {
 /**
  * A contestant podium for the solo game show. The player stands behind it:
  * a gold-rimmed desk, a tapered front with marquee bulbs, a screen saying
- * what happens next, the spin button, and a name plate with the score.
+ * what happens next, and the spin button. (The score lives in the page
+ * header; it used to be repeated on a name plate here.)
  * Purely a frame; the content and the button come from the caller, in
  * reading order (screen, then button), so screen readers meet them in the
  * same order they appear.
  */
-export function Podium({ spinning, score, name = "You", children, action }: PodiumProps) {
+export function Podium({ spinning, children, action }: PodiumProps) {
   return (
     <div className="relative mx-auto w-full max-w-lg pt-2">
       {/* Stage light falling on the podium */}
@@ -46,7 +44,7 @@ export function Podium({ spinning, score, name = "You", children, action }: Podi
       {/* Front panel: a gold edge (outer) around the blue face (inner) */}
       <div className="relative bg-gradient-to-b from-amber-300 to-amber-700 p-[3px]" style={{ clipPath: FRONT }}>
         <div
-          className="relative px-9 sm:px-14 pt-4 pb-7 text-center bg-gradient-to-b from-[#1d3b8f] via-[#13265e] to-[#0a1435]"
+          className="relative px-9 sm:px-14 pt-4 pb-9 text-center bg-gradient-to-b from-[#1d3b8f] via-[#13265e] to-[#0a1435]"
           style={{ clipPath: FRONT }}
         >
           {/* Vertical light strips down each side */}
@@ -75,15 +73,6 @@ export function Podium({ spinning, score, name = "You", children, action }: Podi
 
           {/* The button, set into the podium */}
           <div className="relative mt-5 flex justify-center">{action}</div>
-
-          {/* Name plate */}
-          <div className="relative mt-5 inline-flex items-center gap-3 rounded-lg border border-amber-200/70 bg-gradient-to-b from-amber-100 to-amber-300 px-4 py-1.5 text-slate-900 shadow-[0_2px_0_rgba(0,0,0,0.35)]">
-            <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-amber-900">Contestant</span>
-            <span className="font-black">{name}</span>
-            <span className="font-mono font-black tabular-nums" aria-label={`Score ${score}`}>
-              {score}
-            </span>
-          </div>
         </div>
       </div>
 

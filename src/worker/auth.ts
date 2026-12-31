@@ -30,9 +30,18 @@ export async function createToken(secret: string): Promise<string> {
   return `${exp}.${sig}`;
 }
 
+/**
+ * The one way a token is written: its expiry time in digits, a dot, and 64
+ * lower-case hex characters. Anything else is refused outright. Hex can be
+ * decoded from capitals too, so without this a signed-out token came back to
+ * life with its signature retyped in capitals: the sign-out list holds the
+ * signature exactly as issued.
+ */
+export const TOKEN_SHAPE = /^\d{1,15}\.[0-9a-f]{64}$/;
+
 export async function verifyToken(secret: string, token: string): Promise<boolean> {
-  const [exp, sig] = (token || "").split(".");
-  if (!exp || !sig) return false;
+  if (typeof token !== "string" || !TOKEN_SHAPE.test(token)) return false;
+  const [exp, sig] = token.split(".");
   let ok = false;
   try {
     ok = await crypto.subtle.verify("HMAC", await hmacKey(secret), fromHex(sig), encoder.encode(exp));

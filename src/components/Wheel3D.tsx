@@ -3,8 +3,17 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { cn } from "../lib/utils";
-import { WHEEL } from "../lib/gameshow";
-import { SEGMENT_DEG, segmentSector, boundaryAngle, wheelRotationZ } from "../lib/wheel-geometry";
+import { WHEEL, type WheelSegment } from "../lib/gameshow";
+import {
+  LABEL_RADIUS,
+  SEGMENT_DEG,
+  fromTopClockwise,
+  segmentMidDeg,
+  segmentSector,
+  boundaryAngle,
+  wheelLabelLines,
+  wheelRotationZ,
+} from "../lib/wheel-geometry";
 import { useWheelSpin, flapperTilt, segmentFill, type GameWheelProps, type WheelSpin } from "./Wheel";
 
 // The 3D studio wheel: a lit, metal-rimmed disc with pegs, a flapper pointer
@@ -19,8 +28,63 @@ const RIM_RADIUS = 3.22;
 const BULBS = 24;
 const DEG = Math.PI / 180;
 
-/** The wheel face — segments and labels — painted once onto a texture. */
-function useFaceTexture(): THREE.CanvasTexture {
+/** Side of the square each label is drawn on, in scene units. */
+const LABEL_SIZE = 1.36;
+/** Pixels per side of a label's texture. */
+const LABEL_PX = 320;
+
+/**
+ * One texture per segment label. Labels are separate from the face so they
+ * can turn against the wheel and stay upright wherever their segment is.
+ * Each is sized to fit its segment at any angle: the text may be no wider
+ * than the segment is at the label's distance from the hub.
+ */
+function useLabelTextures(segments: WheelSegment[]): THREE.CanvasTexture[] {
+  const textures = useMemo(
+    () =>
+      segments.map((seg) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = LABEL_PX;
+        const ctx = canvas.getContext("2d")!;
+        const isPoints = seg.kind === "points";
+        const lines = wheelLabelLines(seg.label, seg.kind);
+        const perUnit = LABEL_PX / LABEL_SIZE;
+        // The segment is about 1.22 units across here; leave a margin, and a
+        // little more for two lines, which are taller.
+        const maxWidth = (lines.length > 1 ? 0.98 : 1.1) * perUnit;
+        const family = "Inter, system-ui, sans-serif";
+        let size = isPoints ? 104 : 66;
+        const widest = () => Math.max(...lines.map((l) => ctx.measureText(l).width));
+        ctx.font = `900 ${size}px ${family}`;
+        const natural = widest();
+        if (natural > maxWidth) size = Math.floor((size * maxWidth) / natural);
+        ctx.font = `900 ${size}px ${family}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        const lineHeight = size * 1.06;
+        lines.forEach((line, n) => {
+          const y = LABEL_PX / 2 + (n - (lines.length - 1) / 2) * lineHeight;
+          // A dark edge keeps white text readable on every segment colour.
+          ctx.strokeStyle = "rgba(11,18,32,0.9)";
+          ctx.lineWidth = size * 0.16;
+          ctx.strokeText(line, LABEL_PX / 2, y);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(line, LABEL_PX / 2, y);
+        });
+        const t = new THREE.CanvasTexture(canvas);
+        t.colorSpace = THREE.SRGBColorSpace;
+        t.anisotropy = 8;
+        return t;
+      }),
+    [segments],
+  );
+  useEffect(() => () => textures.forEach((t) => t.dispose()), [textures]);
+  return textures;
+}
+
+/** The wheel face — the coloured segments — painted once onto a texture. */
+function useFaceTexture(segments: WheelSegment[]): THREE.CanvasTexture {
   const texture = useMemo(() => {
     const size = 1024;
     const canvas = document.createElement("canvas");
@@ -29,7 +93,7 @@ function useFaceTexture(): THREE.CanvasTexture {
     const c = size / 2;
     const r = size / 2 - 2;
 
-    WHEEL.forEach((seg, i) => {
+    segments.forEach((seg, i) => {
       // Canvas angles run clockwise from +x, so the top is -90 degrees.
       const start = (i * SEGMENT_DEG - 90) * DEG;
       const end = ((i + 1) * SEGMENT_DEG - 90) * DEG;
@@ -42,19 +106,6 @@ function useFaceTexture(): THREE.CanvasTexture {
       ctx.lineWidth = 8;
       ctx.strokeStyle = "#0b1220";
       ctx.stroke();
-
-      const mid = (i + 0.5) * SEGMENT_DEG - 90;
-      ctx.save();
-      ctx.translate(c + r * 0.66 * Math.cos(mid * DEG), c + r * 0.66 * Math.sin(mid * DEG));
-      ctx.rotate((mid + 90) * DEG);
-      ctx.fillStyle = "#ffffff";
-      ctx.shadowColor = "rgba(0,0,0,0.55)";
-      ctx.shadowBlur = 10;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = seg.kind === "points" ? "900 78px Inter, system-ui, sans-serif" : "800 38px Inter, system-ui, sans-serif";
-      ctx.fillText(seg.label, 0, 0);
-      ctx.restore();
     });
 
     // A soft sheen from the centre, so the face reads as a lit surface.
@@ -70,7 +121,7 @@ function useFaceTexture(): THREE.CanvasTexture {
     t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 8;
     return t;
-  }, []);
+  }, [segments]);
   useEffect(() => () => texture.dispose(), [texture]);
   return texture;
 }
@@ -91,13 +142,28 @@ function StudioEnvironment() {
   return null;
 }
 
-function WheelBody({ spin, reducedMotion, active }: { spin: WheelSpin; reducedMotion: boolean; active: boolean }) {
+function WheelBody({
+  spin,
+  reducedMotion,
+  active,
+  segments,
+}: {
+  spin: WheelSpin;
+  reducedMotion: boolean;
+  active: boolean;
+  segments: WheelSegment[];
+}) {
   const group = useRef<THREE.Group>(null);
   const winner = useRef<THREE.MeshBasicMaterial>(null);
-  const face = useFaceTexture();
+  const face = useFaceTexture(segments);
+  const labelTextures = useLabelTextures(segments);
+  const labels = useRef<(THREE.Mesh | null)[]>([]);
 
   useFrame(({ clock }) => {
-    if (group.current) group.current.rotation.z = wheelRotationZ(spin.rot.get());
+    const turn = wheelRotationZ(spin.rot.get());
+    if (group.current) group.current.rotation.z = turn;
+    // Turn each label back by the same amount, so it stays upright.
+    for (const label of labels.current) if (label) label.rotation.z = -turn;
     if (winner.current) {
       const pulsing = active && !reducedMotion;
       winner.current.opacity = pulsing ? 0.22 + 0.2 * (0.5 + 0.5 * Math.sin(clock.elapsedTime * 7)) : 0.35;
@@ -134,8 +200,26 @@ function WheelBody({ spin, reducedMotion, active }: { spin: WheelSpin; reducedMo
         </mesh>
       )}
 
+      {/* Labels: upright at every position, above the face and the winner's glow */}
+      {segments.map((seg, i) => {
+        const a = fromTopClockwise(segmentMidDeg(i));
+        const d = FACE_RADIUS * LABEL_RADIUS;
+        return (
+          <mesh
+            key={`label-${seg.id}`}
+            ref={(mesh) => {
+              labels.current[i] = mesh;
+            }}
+            position={[Math.cos(a) * d, Math.sin(a) * d, 0.19]}
+          >
+            <planeGeometry args={[LABEL_SIZE, LABEL_SIZE]} />
+            <meshBasicMaterial map={labelTextures[i]} transparent depthWrite={false} toneMapped={false} />
+          </mesh>
+        );
+      })}
+
       {/* Pegs at each boundary — what the flapper clicks against */}
-      {WHEEL.map((seg, i) => {
+      {segments.map((seg, i) => {
         const a = boundaryAngle(i);
         return (
           <mesh
@@ -259,8 +343,17 @@ function CameraRig({ spin, reducedMotion }: { spin: WheelSpin; reducedMotion: bo
   return null;
 }
 
-export default function Wheel3D({ rotation, duration, onTick, className, reducedMotion = false }: GameWheelProps) {
-  const spin = useWheelSpin(rotation, duration, onTick);
+export default function Wheel3D({
+  rotation,
+  duration,
+  onTick,
+  onSpinStart,
+  onLand,
+  className,
+  reducedMotion = false,
+  segments = WHEEL,
+}: GameWheelProps) {
+  const spin = useWheelSpin(rotation, duration, { onTick, onSpinStart, onLand });
 
   // Render every frame only while something moves: the spin, then the landing
   // flash and the camera easing back. Otherwise draw on demand, so a wheel
@@ -301,7 +394,7 @@ export default function Wheel3D({ rotation, duration, onTick, className, reduced
         <pointLight position={[5, -3, 6]} intensity={30} distance={25} color="#fbbf24" />
         <pointLight position={[-6, -2, 5]} intensity={22} distance={25} color="#60a5fa" />
         <RenderOnChange deps={[rotation, spin.landedIndex, active]} />
-        <WheelBody spin={spin} reducedMotion={reducedMotion} active={active} />
+        <WheelBody spin={spin} reducedMotion={reducedMotion} active={active} segments={segments} />
         <Rim spin={spin} reducedMotion={reducedMotion} />
         <Pointer spin={spin} />
         <CameraRig spin={spin} reducedMotion={reducedMotion} />

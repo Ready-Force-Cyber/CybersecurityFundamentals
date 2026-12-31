@@ -4,13 +4,22 @@
 // the editable question bank, the login rate-limit counters, and a registry of
 // active room codes (so the dashboard and metrics can enumerate sessions).
 import { CYBER_QUESTIONS } from "../server-data/question-bank";
-import { reconcileBank } from "../lib/questions";
+import { mergeNewBuiltIns, reconcileBank } from "../lib/questions";
 import { addQuestion, updateQuestion, removeQuestion, validateBank } from "../lib/bank-edits";
 import type { Question } from "../constants";
+import { type LiveLocks, addLock, removeLock, isLocked } from "../lib/live-lock";
+import { createToken, verifyToken } from "./auth";
+import { type RateTable, isOverLimit, recordHit } from "../lib/rate-limit";
 
-interface RateEntry {
-  count: number;
-  resetAt: number;
+interface SigningKey {
+  /** SHA-256 of the instructor password the key was made for. */
+  fingerprint: string;
+  /** Random 256-bit secret, hex. Never leaves this object. */
+  secret: string;
+}
+
+function randomHex(bytes: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export class GlobalDO {
@@ -30,12 +39,61 @@ export class GlobalDO {
       // A bank saved before a schema field existed would otherwise be served
       // forever, silently disabling anything that depends on that field.
       // Patch in the missing metadata and persist the repair once.
-      const { questions, repaired } = reconcileBank(stored, CYBER_QUESTIONS);
-      if (repaired) await storage.put("questions", questions);
-      return questions;
+      const { questions: patched, repaired } = reconcileBank(stored, CYBER_QUESTIONS);
+      // Questions added to the built-in bank since this copy was saved join
+      // it once. Ones an instructor has removed are not brought back.
+      const offered = await storage.get<string[]>("builtInOffered");
+      const merged = mergeNewBuiltIns(patched, CYBER_QUESTIONS, offered);
+      if (repaired || merged.added > 0) await storage.put("questions", merged.questions);
+      if (!offered || offered.length !== merged.offered.length) {
+        await storage.put("builtInOffered", merged.offered);
+      }
+      return merged.questions;
+    };
+
+    /**
+     * A bank saved by an instructor from this release on has seen every
+     * built-in question there is, so none is added to it behind their back.
+     */
+    const markBuiltInsOffered = () => storage.put("builtInOffered", CYBER_QUESTIONS.map((q) => q.id));
+
+    /**
+     * The token-signing secret: random, kept only here. A new password (a new
+     * fingerprint) gets a new secret, which signs every instructor out.
+     */
+    const signingSecret = async (fingerprint: string): Promise<string> => {
+      const stored = await storage.get<SigningKey>("signingKey");
+      if (stored && stored.fingerprint === fingerprint) return stored.secret;
+      const fresh: SigningKey = { fingerprint, secret: randomHex(32) };
+      await storage.put("signingKey", fresh);
+      await storage.delete("revokedTokens");
+      return fresh.secret;
     };
 
     switch (action) {
+      // ---- Instructor tokens ------------------------------------------
+      case "auth:issue": {
+        return json({ token: await createToken(await signingSecret(String(body.fingerprint))) });
+      }
+      case "auth:verify": {
+        const token = String(body.token ?? "");
+        const ok = await verifyToken(await signingSecret(String(body.fingerprint)), token);
+        if (!ok) return json({ ok: false });
+        const revoked = (await storage.get<Record<string, number>>("revokedTokens")) ?? {};
+        return json({ ok: !revoked[token.split(".")[1]] });
+      }
+      case "auth:revoke": {
+        const token = String(body.token ?? "");
+        if (!(await verifyToken(await signingSecret(String(body.fingerprint)), token))) return json({ ok: true });
+        const now = Date.now();
+        const revoked = (await storage.get<Record<string, number>>("revokedTokens")) ?? {};
+        for (const [sig, exp] of Object.entries(revoked)) if (exp <= now) delete revoked[sig];
+        const [exp, sig] = token.split(".");
+        revoked[sig] = Number(exp);
+        await storage.put("revokedTokens", revoked);
+        return json({ ok: true });
+      }
+
       case "questions:get": {
         return json({ questions: await loadBank() });
       }
@@ -44,6 +102,7 @@ export class GlobalDO {
         const checked = validateBank(body.questions);
         if (!checked.ok) return json({ error: checked.error }, checked.status);
         await storage.put("questions", checked.value);
+        await markBuiltInsOffered();
         return json({ questions: checked.value });
       }
 
@@ -61,6 +120,7 @@ export class GlobalDO {
               : removeQuestion(bank, String(body.id ?? ""));
         if (!result.ok) return json({ error: result.error }, result.status);
         await storage.put("questions", result.value.bank);
+        await markBuiltInsOffered();
         return json(
           { question: result.value.question, questions: result.value.bank },
           action === "questions:add" ? 201 : 200,
@@ -74,23 +134,36 @@ export class GlobalDO {
         return json({ questions: CYBER_QUESTIONS });
       }
 
+      // Count a request against a limit. With `peek`, only say whether the
+      // limit is already used up (nothing is counted or stored).
       case "rate": {
-        const { key, limit, windowMs } = body;
+        const key = String(body.key ?? "");
+        const limit = Number(body.limit) || 1;
+        const windowMs = Number(body.windowMs) || 60_000;
         const now = Date.now();
-        const map = (await storage.get<Record<string, RateEntry>>("rate")) ?? {};
-        // Prune expired entries so the map can't grow without bound.
-        for (const k of Object.keys(map)) if (now > map[k].resetAt) delete map[k];
-        const e = map[key];
-        let limited = false;
-        if (!e || now > e.resetAt) {
-          map[key] = { count: 1, resetAt: now + windowMs };
-        } else if (e.count >= limit) {
-          limited = true;
-        } else {
-          e.count++;
-        }
-        await storage.put("rate", map);
-        return json({ limited });
+        const table = (await storage.get<RateTable>("rate")) ?? {};
+        if (body.peek) return json({ limited: isOverLimit(table, key, limit, now) });
+        // Expired entries are pruned and the table is capped in size, so it
+        // can always be saved, even under a flood from very many addresses.
+        const result = recordHit(table, key, limit, windowMs, now);
+        await storage.put("rate", result.table);
+        return json({ limited: result.limited });
+      }
+
+      // Questions on screen in a live game, hidden from the solo answer check.
+      case "live:lock": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        await storage.put("liveLocks", addLock(locks, String(body.id), Number(body.until) || 0, Date.now()));
+        return json({ ok: true });
+      }
+      case "live:unlock": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        await storage.put("liveLocks", removeLock(locks, String(body.id)));
+        return json({ ok: true });
+      }
+      case "live:check": {
+        const locks = (await storage.get<LiveLocks>("liveLocks")) ?? {};
+        return json({ locked: isLocked(locks, String(body.id), Date.now()) });
       }
 
       case "rooms:add": {

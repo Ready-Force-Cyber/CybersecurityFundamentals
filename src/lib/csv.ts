@@ -38,6 +38,8 @@ export const STUDENT_CSV_HEADERS = [
   "Correct",
   "Accuracy (%)",
   "Total Time (s)",
+  // Last, so the columns before it keep their places in a gradebook import.
+  "Session",
 ] as const;
 
 /** Build the per-student results CSV shown in the admin metrics tab. */
@@ -51,13 +53,18 @@ export function studentsToCsv(students: StudentStat[]): string {
       s.correct,
       s.accuracy,
       s.completionTime,
+      s.session ?? "",
     ]),
   ];
   return toCsv(rows);
 }
 
-/** Timestamped filename, e.g. ready-force-labs-results-2026-08-16.csv */
-export function csvFilename(now: Date = new Date()): string {
+/**
+ * Timestamped filename, e.g. ready-force-labs-results-2026-08-16.csv, with
+ * the session code in it when the export is one session's results.
+ */
+export function csvFilename(now: Date = new Date(), session?: string): string {
   const stamp = now.toISOString().slice(0, 10);
-  return `ready-force-labs-results-${stamp}.csv`;
+  const code = session?.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  return `ready-force-labs-results-${code ? `${code}-` : ""}${stamp}.csv`;
 }

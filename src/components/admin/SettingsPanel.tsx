@@ -17,12 +17,7 @@ import { cn } from "../../lib/utils";
 import { validateBank, validateQuestion } from "../../lib/bank-edits";
 import { CONCEPTS } from "../SoloMap";
 
-type CheckLevel = "pass" | "warn" | "fail";
-interface CheckResult {
-  label: string;
-  level: CheckLevel;
-  detail: string;
-}
+import type { CheckLevel, CheckResult } from "../../lib/system-check";
 
 /** Run the health checks an instructor can act on. Exported for tests. */
 export async function runSystemCheck(): Promise<CheckResult[]> {
@@ -141,12 +136,31 @@ function Card({ title, icon, children }: { title: string; icon: ReactNode; child
 interface SettingsPanelProps {
   sound: boolean;
   onSoundChange: (on: boolean) => void;
+  lobbyMusic: boolean;
+  onLobbyMusicChange: (on: boolean) => void;
   onResetSetup: () => void;
   questions: Question[];
   onQuestionsChange: (questions: Question[]) => void;
+  /** The system check is run by the console, so the Host tab shows it too. */
+  checking: boolean;
+  results: CheckResult[] | null;
+  checkedAt: Date | null;
+  onRunCheck: () => void;
 }
 
-export function SettingsPanel({ sound, onSoundChange, onResetSetup, questions, onQuestionsChange }: SettingsPanelProps) {
+export function SettingsPanel({
+  sound,
+  onSoundChange,
+  lobbyMusic,
+  onLobbyMusicChange,
+  onResetSetup,
+  questions,
+  onQuestionsChange,
+  checking,
+  results,
+  checkedAt,
+  onRunCheck: check,
+}: SettingsPanelProps) {
   const [setupReset, setSetupReset] = useState(false);
 
   // Backup and import
@@ -154,11 +168,6 @@ export function SettingsPanel({ sound, onSoundChange, onResetSetup, questions, o
   const [importPlan, setImportPlan] = useState<{ name: string; questions: Question[] } | null>(null);
   const [importMessage, setImportMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [importing, setImporting] = useState(false);
-
-  // System check
-  const [checking, setChecking] = useState(false);
-  const [results, setResults] = useState<CheckResult[] | null>(null);
-  const [checkedAt, setCheckedAt] = useState<Date | null>(null);
 
   const downloadBank = () => {
     const blob = new Blob([JSON.stringify({ questions }, null, 2)], { type: "application/json" });
@@ -208,16 +217,6 @@ export function SettingsPanel({ sound, onSoundChange, onResetSetup, questions, o
     }
   };
 
-  const check = async () => {
-    setChecking(true);
-    try {
-      setResults(await runSystemCheck());
-      setCheckedAt(new Date());
-    } finally {
-      setChecking(false);
-    }
-  };
-
   const problems = results?.filter((r) => r.level !== "pass").length ?? 0;
 
   return (
@@ -233,7 +232,7 @@ export function SettingsPanel({ sound, onSoundChange, onResetSetup, questions, o
       <Card title="System check" icon={<Stethoscope className="w-5 h-5" aria-hidden="true" />}>
         <p className="text-sm text-slate-600">
           Checks the server, your sign-in, that students can't see answers, and whether the question bank
-          covers every concept and level. Run it before a class.
+          covers every concept and level. It runs when you sign in, and the result shows on the Host tab.
         </p>
         <button
           onClick={check}
@@ -289,6 +288,30 @@ export function SettingsPanel({ sound, onSoundChange, onResetSetup, questions, o
                 className={cn(
                   "absolute top-1 left-1 w-5 h-5 rounded-full bg-white shadow transition-transform",
                   sound && "translate-x-5",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-100">
+            <div>
+              <p id="lobby-music-label" className="font-semibold text-slate-900">Waiting-room music</p>
+              <p className="text-sm text-slate-500">A calm loop on your screen while students join. Stops when you begin.</p>
+            </div>
+            <button
+              role="switch"
+              aria-checked={lobbyMusic}
+              aria-labelledby="lobby-music-label"
+              onClick={() => onLobbyMusicChange(!lobbyMusic)}
+              className={cn(
+                "relative w-12 h-7 rounded-full transition-colors shrink-0 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/40",
+                lobbyMusic ? "bg-blue-600" : "bg-slate-300",
+              )}
+            >
+              <span
+                className={cn(
+                  "absolute top-1 left-1 w-5 h-5 rounded-full bg-white shadow transition-transform",
+                  lobbyMusic && "translate-x-5",
                 )}
                 aria-hidden="true"
               />

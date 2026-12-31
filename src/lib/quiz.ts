@@ -57,7 +57,8 @@ export function shuffled<T>(items: readonly T[], rng: () => number = Math.random
  * polling); omit it for a fresh order per call.
  */
 export function toPublicQuestion(q: Question, seed?: string): PublicQuestion {
-  const { correctAnswer: _answer, explanation: _explanation, ...rest } = q;
+  // `reviewed` is the instructors' own note; students have no use for it.
+  const { correctAnswer: _answer, explanation: _explanation, reviewed: _reviewed, ...rest } = q;
   const rng = seed === undefined ? Math.random : seededRng(seed);
   return {
     ...rest,
@@ -81,6 +82,28 @@ export function revealAnswer(q: Question, answer: unknown): AnswerReveal {
     correctAnswer: typeof q.correctAnswer === "string" ? q.correctAnswer : "",
     explanation: typeof q.explanation === "string" ? q.explanation : "",
   };
+}
+
+/** A hint for solo practice: one wrong option to cross out, or none. */
+export interface AnswerHint {
+  remove: string | null;
+}
+
+/**
+ * Pick one wrong option to take away. It is the same option every time for a
+ * given question, whatever order its options are in, so asking again never
+ * narrows the choice further. A question
+ * with fewer than three options gets no hint, because removing one would give
+ * the answer away.
+ */
+export function hintFor(q: Question): AnswerHint {
+  const options = Array.isArray(q.options) ? q.options.filter((o): o is string => typeof o === "string") : [];
+  // Sorted, so the pick does not depend on the order the options are stored in.
+  const wrong = options.filter((o) => !gradeAnswer(q, o)).sort();
+  // No hint either when the key matches none of the options (a broken question).
+  if (options.length < 3 || wrong.length === 0 || wrong.length === options.length) return { remove: null };
+  const rng = seededRng(`hint:${q.id}`);
+  return { remove: wrong[Math.min(wrong.length - 1, Math.floor(rng() * wrong.length))] };
 }
 
 // ---- Live quiz --------------------------------------------------------------
@@ -153,7 +176,7 @@ export interface QuizPlayer {
 /** The slice of a room record the quiz reads. */
 export interface QuizRoom {
   status: "waiting" | "started" | "finished";
-  mode: "quiz" | "gameshow";
+  mode: "quiz" | "gameshow" | "closecall";
   endTime: number;
   timePerQuestion: number;
   quizQuestions?: Question[];
@@ -230,27 +253,31 @@ export function answerQuizQuestion(
   }
 
   const q = questions[progress.index];
-  const reveal = revealAnswer(q, answer);
   const { points, timedOut, timeTaken } = scoreQuizAnswer(
-    reveal.correct,
+    gradeAnswer(q, answer),
     room.timePerQuestion,
     now - progress.shownAt,
   );
-  const correct = reveal.correct && !timedOut;
+  const correct = gradeAnswer(q, answer) && !timedOut;
 
   player.score += points;
   player.history.push({
     question: { id: q.id, question: q.question, concept: q.concept, difficulty: q.difficulty },
     correct,
     timeTaken,
+    // Kept for the end-of-session review (capped: it's free text from a client).
+    answer: typeof answer === "string" ? answer.slice(0, 500) : "",
   });
   progress.index += 1;
   progress.shownAt = null;
 
+  // Right or wrong and the points, but not the right answer or explanation:
+  // every player gets the same questions, so revealing them now would let a
+  // second account read the answer for the first. They're in the review once
+  // the session is over (quizReview).
   return {
     status: 200,
     body: {
-      ...reveal,
       correct,
       timedOut,
       awarded: points,
@@ -258,4 +285,44 @@ export function answerQuizQuestion(
       done: progress.index >= questions.length,
     },
   };
+}
+
+/** True once nobody in the session can answer any more. */
+export function quizIsOver(room: QuizRoom, now: number): boolean {
+  return room.status === "finished" || (room.endTime > 0 && now > room.endTime + QUIZ_ANSWER_GRACE_MS);
+}
+
+export interface QuizReviewItem {
+  id: string;
+  question: string;
+  concept?: string;
+  yourAnswer: string | null;
+  correct: boolean;
+  correctAnswer: string;
+  explanation: string;
+}
+
+/**
+ * A player's review of the whole quiz: every question in the session, what
+ * they answered, and the right answer with its explanation. Only once the
+ * session is over, so no answer reaches anyone while scores can still change.
+ */
+export function quizReview(room: QuizRoom, player: QuizPlayer, now: number): QuizResult {
+  if (room.mode !== "quiz") return fail(409, "This session is not a quiz.");
+  if (!quizIsOver(room, now)) {
+    return { status: 409, body: { error: "The answers are shown when the session ends.", pending: true } };
+  }
+  const items: QuizReviewItem[] = (room.quizQuestions ?? []).map((q) => {
+    const mine = [...player.history].reverse().find((h: any) => h?.question?.id === q.id) as any;
+    return {
+      id: q.id,
+      question: q.question,
+      concept: q.concept,
+      yourAnswer: mine ? (mine.answer ?? null) : null,
+      correct: !!mine?.correct,
+      correctAnswer: typeof q.correctAnswer === "string" ? q.correctAnswer : "",
+      explanation: typeof q.explanation === "string" ? q.explanation : "",
+    };
+  });
+  return { status: 200, body: { items } };
 }

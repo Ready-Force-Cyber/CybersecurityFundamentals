@@ -2,12 +2,28 @@ name = "cybersecurityfundamentals"
 main = "src/worker/index.ts"
 compatibility_date = "2024-11-06"
 
+# Public address: cybersecurity.readyforcelabs.com, as a Cloudflare Custom
+# Domain. The domain is in this Cloudflare account; Cloudflare creates the DNS
+# record and certificate. Other projects use their own subdomains of it
+# (prompt.readyforcelabs.com, intake.readyforcelabs.com) and aren't affected.
+# The workers.dev address stays on as well.
+routes = [
+  { pattern = "cybersecurity.readyforcelabs.com", custom_domain = true },
+]
+workers_dev = true
+
 # Serve the built client (dist/) as static assets. The Worker is invoked for
 # requests that don't match an asset — i.e. /api/* — and falls back to ASSETS
 # for everything else.
 [assets]
 directory = "./dist"
 binding = "ASSETS"
+# A page address that isn't a file (a mistyped or bookmarked URL) loads the
+# app instead of a bare 404. /api/* always runs the Worker first, so API calls
+# are never answered with the app's HTML. Security headers for these static
+# files come from public/_headers (copied into dist/ by the build).
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
 
 # Durable Objects hold live session state (one RoomDO per room) plus a single
 # GlobalDO for the question bank, login rate limiting, and the room registry.

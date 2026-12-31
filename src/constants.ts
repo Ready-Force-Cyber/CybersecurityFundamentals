@@ -51,4 +51,10 @@ export interface Question {
   difficulty: 'easy' | 'medium' | 'hard';
   /** Optional framework alignment, shown to learners and summarised for staff. */
   standards?: QuestionStandards;
+  /**
+   * An instructor has checked this question and marked it reviewed. Staff
+   * only: it is stripped from the copy students receive, and the server
+   * clears it when the question is edited.
+   */
+  reviewed?: boolean;
 }

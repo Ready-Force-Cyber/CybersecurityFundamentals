@@ -9,7 +9,8 @@ import {
   type MotionValue,
 } from "motion/react";
 import { cn } from "../lib/utils";
-import { WHEEL } from "../lib/gameshow";
+import { WHEEL, type WheelSegment } from "../lib/gameshow";
+import { LABEL_RADIUS, wheelLabelLines } from "../lib/wheel-geometry";
 
 // The game-show wheel, shared by the class projector view and solo play.
 //
@@ -32,6 +33,7 @@ const BULBS = 24;
 export function segmentFill(index: number, kind: string) {
   if (kind === "bankrupt") return "#0f172a";
   if (kind === "lose_turn") return "#7f1d1d";
+  if (kind === "hint") return "#0f766e";
   if (kind === "double") return "#a16207";
   return index % 2 === 0 ? "#1d4ed8" : "#1e40af";
 }
@@ -96,7 +98,17 @@ export interface WheelSpin {
  * rules and stop on the same segment: a fast start, a long coast, a small
  * overshoot past the target, then a settle back onto it.
  */
-export function useWheelSpin(rotation: number, duration: number, onTick?: () => void): WheelSpin {
+/** What a spin reports as it happens, e.g. to play sounds in time with it. */
+export interface WheelEvents {
+  /** Each time a segment boundary passes the pointer while spinning. */
+  onTick?: () => void;
+  /** An animated spin begins. */
+  onSpinStart?: () => void;
+  /** An animated spin comes to rest (not called for a jump with no animation). */
+  onLand?: () => void;
+}
+
+export function useWheelSpin(rotation: number, duration: number, events: WheelEvents = {}): WheelSpin {
   const rot = useMotionValue(rotation);
   const [spinning, setSpinning] = useState(false);
   const [settled, setSettled] = useState(false);
@@ -105,8 +117,9 @@ export function useWheelSpin(rotation: number, duration: number, onTick?: () => 
   spinningRef.current = spinning;
   const lastSegment = useRef(segmentAtPointer(rotation));
   const direction = useRef(1);
-  const onTickRef = useRef(onTick);
-  onTickRef.current = onTick;
+  // Read the latest callbacks without restarting the spin when they change.
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
 
   useEffect(() => {
     const from = rot.get();
@@ -120,6 +133,7 @@ export function useWheelSpin(rotation: number, duration: number, onTick?: () => 
     direction.current = rotation > from ? 1 : -1;
     setSpinning(true);
     setSettled(false);
+    eventsRef.current.onSpinStart?.();
     const controls = animate(rot, [from, rotation + direction.current * OVERSHOOT_DEGREES, rotation], {
       duration,
       times: [0, 0.86, 1],
@@ -131,6 +145,7 @@ export function useWheelSpin(rotation: number, duration: number, onTick?: () => 
     controls.then(() => {
       setSpinning(false);
       setSettled(true);
+      eventsRef.current.onLand?.();
     });
     return () => controls.stop();
   }, [rotation, duration, rot]);
@@ -141,28 +156,35 @@ export function useWheelSpin(rotation: number, duration: number, onTick?: () => 
     const segment = segmentAtPointer(r);
     if (segment !== lastSegment.current) {
       lastSegment.current = segment;
-      if (spinningRef.current) onTickRef.current?.();
+      if (spinningRef.current) eventsRef.current.onTick?.();
     }
   });
 
   return { rot, spinning, settled, direction, landedIndex: settled ? segmentAtPointer(rotation) : null };
 }
 
-export interface WheelFaceProps {
+export interface WheelFaceProps extends WheelEvents {
   /** Rotation in degrees; the pointer is at the top. */
   rotation: number;
   /** Seconds the wheel takes to reach `rotation`; 0 jumps straight there. */
   duration: number;
-  /** Called each time a segment boundary passes the pointer while spinning. */
-  onTick?: () => void;
   /** Sizing classes for the square wrapper; the wheel fills it. */
   className?: string;
+  /**
+   * The segments to draw, in order from the top. Defaults to the class wheel.
+   * Any other wheel must have the same number of segments.
+   */
+  segments?: WheelSegment[];
 }
 
 /** The wheel itself: pointer, rim lights and the rotating face. */
-export function WheelFace({ rotation, duration, onTick, className }: WheelFaceProps) {
+export function WheelFace({ rotation, duration, onTick, onSpinStart, onLand, className, segments = WHEEL }: WheelFaceProps) {
   const R = 150;
-  const { rot, spinning, settled, direction, landedIndex } = useWheelSpin(rotation, duration, onTick);
+  const { rot, spinning, settled, direction, landedIndex } = useWheelSpin(rotation, duration, {
+    onTick,
+    onSpinStart,
+    onLand,
+  });
 
   // The pointer is a flapper: it is knocked sideways as each boundary passes
   // and springs back while the wheel crosses the segment.
@@ -174,6 +196,10 @@ export function WheelFace({ rotation, duration, onTick, className }: WheelFacePr
 
   const VIEW = R * 2 + 36; // room for the rim and bulbs
   const C = VIEW / 2;
+
+  // Labels turn against the wheel, so they stay upright wherever their
+  // segment is: nothing is ever upside down at the bottom.
+  const upright = useTransform(rot, (r) => -r);
 
   return (
     <div className={cn("relative aspect-square shrink-0", className ?? "w-[300px]")} aria-hidden="true">
@@ -221,25 +247,38 @@ export function WheelFace({ rotation, duration, onTick, className }: WheelFacePr
 
         {/* The rotating face */}
         <motion.g style={{ rotate: rot, filter: blur }}>
-          {WHEEL.map((seg, i) => {
+          {segments.map((seg, i) => {
             const mid = i * SEGMENT_ANGLE + SEGMENT_ANGLE / 2 - 90;
-            const tx = C + R * 0.65 * Math.cos((mid * Math.PI) / 180);
-            const ty = C + R * 0.65 * Math.sin((mid * Math.PI) / 180);
+            const tx = C + R * LABEL_RADIUS * Math.cos((mid * Math.PI) / 180);
+            const ty = C + R * LABEL_RADIUS * Math.sin((mid * Math.PI) / 180);
+            const lines = wheelLabelLines(seg.label, seg.kind);
+            // Sized to the longest line, so every label fits its segment at any angle.
+            const longest = Math.max(...lines.map((l) => l.length));
+            const fontSize = seg.kind === "points" ? Math.min(23, 84 / longest) : Math.min(14, 82 / longest);
+            const lineHeight = fontSize * 1.08;
             return (
               <g key={seg.id}>
                 <path d={wedgePath(i, R, C, C)} fill={segmentFill(i, seg.kind)} stroke="#0b1220" strokeWidth="2" />
-                <text
-                  x={tx}
-                  y={ty}
-                  fill="white"
-                  fontSize={seg.kind === "points" ? 20 : 11}
-                  fontWeight="700"
-                  textAnchor="middle"
-                  dominantBaseline="middle"
-                  transform={`rotate(${mid + 90}, ${tx}, ${ty})`}
-                >
-                  {seg.label}
-                </text>
+                <motion.g style={{ rotate: upright, transformBox: "fill-box", transformOrigin: "center" }}>
+                  {lines.map((line, n) => (
+                    <text
+                      key={line}
+                      x={tx}
+                      y={ty + (n - (lines.length - 1) / 2) * lineHeight}
+                      fill="white"
+                      stroke="#0b1220"
+                      strokeWidth={fontSize * 0.14}
+                      paintOrder="stroke"
+                      fontSize={fontSize}
+                      fontWeight="900"
+                      letterSpacing={seg.kind === "points" ? 0 : 0.3}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                    >
+                      {line}
+                    </text>
+                  ))}
+                </motion.g>
               </g>
             );
           })}

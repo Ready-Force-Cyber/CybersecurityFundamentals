@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { computeMetrics, type MetricsPlayer } from "../src/lib/metrics";
+import { computeMetrics, type MetricsPlayer, cleanSuggestions } from "../src/lib/metrics";
+import { anonymizeMetrics } from "../src/lib/metrics";
 
 function entry(id: string, correct: boolean, extra: Record<string, unknown> = {}) {
   return {
@@ -98,6 +99,17 @@ describe("computeMetrics — totals", () => {
   });
 });
 
+describe("computeMetrics — sessions", () => {
+  it("carries each player's session code through to their row", () => {
+    const m = computeMetrics([
+      { id: "a", name: "Ada", score: 1, session: "ABCDEF" },
+      { id: "b", name: "Bo", score: 2 },
+    ]);
+    expect(m.students[0].session).toBe("ABCDEF");
+    expect("session" in m.students[1]).toBe(false);
+  });
+});
+
 describe("computeMetrics — per-question item analysis", () => {
   it("aggregates attempts and correctness per question across students", () => {
     const players: MetricsPlayer[] = [
@@ -192,5 +204,50 @@ describe("computeMetrics — per-question item analysis", () => {
     expect(totalQuestionsAttempted).toBe(2);
     expect(questionStats).toHaveLength(1);
     expect(questionStats[0]).toMatchObject({ question: "Unknown Question", attempted: 2, correct: 1 });
+  });
+});
+
+describe("anonymizeMetrics", () => {
+  it("keeps class totals and drops every student name and id", () => {
+    const m = computeMetrics([
+      { id: "p1", name: "Zelda Quill", score: 300, history: [{ question: { id: "q1", question: "Q?", concept: "integrity", difficulty: "easy" }, correct: false, timeTaken: 3 }] },
+    ]);
+    const a = anonymizeMetrics(m);
+    const text = JSON.stringify(a);
+    expect(text).not.toContain("Zelda");
+    expect(text).not.toContain("p1");
+    expect(a).toMatchObject({ totalStudents: 1, averageScore: 300 });
+    expect(a.mostMissed[0]).toMatchObject({ question: "Q?", percentMissed: 100 });
+  });
+});
+
+describe("cleanSuggestions", () => {
+  it("keeps titles and descriptions and drops everything else", () => {
+    const raw = {
+      suggestions: [
+        { title: " Reteach phishing ", description: "Most of the class missed it.", link: "https://evil.example", html: "<b>x</b>" },
+        { title: "No description" },
+        { title: 7, description: "wrong type" },
+        "just text",
+        null,
+        { title: "", description: "empty title" },
+      ],
+      debug: { prompt: "..." },
+    };
+    expect(cleanSuggestions(raw)).toEqual([{ title: "Reteach phishing", description: "Most of the class missed it." }]);
+  });
+
+  it("returns an empty list for a reply that is not the expected shape", () => {
+    for (const raw of [null, undefined, "text", 5, [], {}, { suggestions: "none" }, { suggestions: { 0: {} } }]) {
+      expect(cleanSuggestions(raw)).toEqual([]);
+    }
+  });
+
+  it("caps how many and how long", () => {
+    const many = { suggestions: Array.from({ length: 12 }, (_, i) => ({ title: `T${i}`, description: "d".repeat(5000) })) };
+    const out = cleanSuggestions(many);
+    expect(out).toHaveLength(5);
+    expect(out[0].description).toHaveLength(800);
+    expect(cleanSuggestions({ suggestions: [{ title: "t".repeat(999), description: "d" }] })[0].title).toHaveLength(140);
   });
 });

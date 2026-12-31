@@ -77,3 +77,19 @@ describe("Node server with no APP_PASSWORD", () => {
     expect(JSON.stringify(await res.json())).not.toContain("correctAnswer");
   });
 });
+
+describe("Node server not behind a proxy (TRUST_PROXY unset)", () => {
+  // A made-up X-Forwarded-For header must not buy fresh sign-in attempts.
+  it("rate-limits by the real address, ignoring spoofed X-Forwarded-For", async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const res = await fetch(`${BASE}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": `203.0.113.${i + 1}` },
+        body: JSON.stringify({ password: "guess" }),
+      });
+      statuses.push(res.status);
+    }
+    expect(statuses).toContain(429);
+  });
+});

@@ -76,8 +76,9 @@ export function SessionsPanel({ sessions, onDelete }: SessionsPanelProps) {
         <div>
           <h3 className="text-2xl font-bold text-slate-900 tracking-tight">Sessions</h3>
           <p className="text-sm text-slate-500 mt-1">
-            {running.length} running · {finished.length} finished. Sessions clear themselves after a while;
-            delete them here to tidy up sooner.
+            {running.length} running · {finished.length} finished. To protect students' data, each session
+            and its results delete themselves 24 hours after it starts. Download the results CSV from Reports
+            if you need to keep them; delete sessions here to tidy up sooner.
           </p>
         </div>
         {finished.length > 0 && (

@@ -171,3 +171,78 @@ describe("newQuestionId", () => {
     expect(id).not.toBe("q-00000000");
   });
 });
+
+describe("the reviewed mark", () => {
+  it("is kept only when it is exactly true", () => {
+    const kept = validateQuestion({ ...good, reviewed: true });
+    expect(kept.ok && kept.value.reviewed).toBe(true);
+    for (const reviewed of [false, "true", 1, null, undefined, {}]) {
+      const out = validateQuestion({ ...good, reviewed });
+      expect(out.ok && "reviewed" in out.value).toBe(false);
+    }
+  });
+
+  it("can be put on a question and taken off without changing anything else", () => {
+    const start = bank();
+    const target = start[3];
+    const on = updateQuestion(start, target.id, { ...target, reviewed: true });
+    if (!on.ok) throw new Error(on.error);
+    expect(on.value.question.reviewed).toBe(true);
+    expect(on.value.question.question).toBe(target.question.trim());
+    expect(on.value.question.correctAnswer).toBe(target.correctAnswer);
+    expect(on.value.bank.filter((q) => q.reviewed)).toHaveLength(1);
+
+    const { reviewed: _r, ...rest } = on.value.question;
+    const off = updateQuestion(on.value.bank, target.id, rest);
+    if (!off.ok) throw new Error(off.error);
+    expect("reviewed" in off.value.question).toBe(false);
+  });
+
+  it("stays through an edit that changes nothing", () => {
+    const start = bank();
+    const marked = updateQuestion(start, start[0].id, { ...start[0], reviewed: true });
+    if (!marked.ok) throw new Error(marked.error);
+    const again = updateQuestion(marked.value.bank, start[0].id, { ...marked.value.question });
+    expect(again.ok && again.value.question.reviewed).toBe(true);
+  });
+
+  it("comes off when the question, options, answer, explanation, level or concept change", () => {
+    const start = bank();
+    const marked = updateQuestion(start, start[0].id, { ...start[0], reviewed: true });
+    if (!marked.ok) throw new Error(marked.error);
+    const q = marked.value.question;
+    const other = q.options!.find((o) => o !== q.correctAnswer)!;
+    const changes: Partial<Question>[] = [
+      { question: `${q.question} (reworded)` },
+      { options: [...q.options!].reverse() },
+      { correctAnswer: other },
+      { explanation: `${q.explanation} More.` },
+      { difficulty: q.difficulty === "hard" ? "easy" : "hard" },
+      { concept: q.concept === "integrity" ? "availability" : "integrity" },
+      { imageUrl: "https://example.com/picture.png" },
+    ];
+    for (const change of changes) {
+      const out = updateQuestion(marked.value.bank, q.id, { ...q, ...change, reviewed: true });
+      if (!out.ok) throw new Error(out.error);
+      expect("reviewed" in out.value.question).toBe(false);
+    }
+  });
+
+  it("never reaches students", () => {
+    const start = bank();
+    const marked = updateQuestion(start, start[0].id, { ...start[0], reviewed: true });
+    if (!marked.ok) throw new Error(marked.error);
+    const publicCopy = toPublicQuestion(marked.value.question);
+    expect("reviewed" in publicCopy).toBe(false);
+    expect(JSON.stringify(marked.value.bank.map((q) => toPublicQuestion(q)))).not.toContain("reviewed");
+  });
+
+  it("survives a backup and import", () => {
+    const start = bank();
+    const marked = updateQuestion(start, start[2].id, { ...start[2], reviewed: true });
+    if (!marked.ok) throw new Error(marked.error);
+    const restored = validateBank(JSON.parse(JSON.stringify(marked.value.bank)));
+    if (!restored.ok) throw new Error(restored.error);
+    expect(restored.value.filter((q) => q.reviewed).map((q) => q.id)).toEqual([start[2].id]);
+  });
+});

@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { segmentSector, boundaryAngle, wheelRotationZ, SEGMENT_DEG, fromTopClockwise } from "../src/lib/wheel-geometry";
+import {
+  segmentSector,
+  boundaryAngle,
+  wheelRotationZ,
+  SEGMENT_DEG,
+  fromTopClockwise,
+  segmentMidDeg,
+  wheelLabelLines,
+} from "../src/lib/wheel-geometry";
 import { nextWheelRotation, segmentAtPointer, flapperTilt, SEGMENT_ANGLE } from "../src/components/Wheel";
 import { WHEEL } from "../src/lib/gameshow";
 
@@ -81,5 +89,31 @@ describe("flapperTilt", () => {
       expect(Math.abs(flapperTilt(r, 1))).toBeLessThanOrEqual(26);
       expect(Math.abs(flapperTilt(r, -1))).toBeLessThanOrEqual(26);
     }
+  });
+});
+
+describe("wheel labels", () => {
+  it("leaves point values alone", () => {
+    expect(wheelLabelLines("1000", "points")).toEqual(["1000"]);
+  });
+
+  it("writes word labels in capitals, on two balanced lines when there are several words", () => {
+    expect(wheelLabelLines("Double", "double")).toEqual(["DOUBLE"]);
+    expect(wheelLabelLines("Setback", "bankrupt")).toEqual(["SETBACK"]);
+    expect(wheelLabelLines("Lose a Turn", "lose_turn")).toEqual(["LOSE A", "TURN"]);
+  });
+
+  it("gives every segment on the wheel a label of at most two short lines", () => {
+    for (const seg of WHEEL) {
+      const lines = wheelLabelLines(seg.label, seg.kind);
+      expect(lines.length).toBeGreaterThan(0);
+      expect(lines.length).toBeLessThanOrEqual(2);
+      for (const line of lines) expect(line.length).toBeLessThanOrEqual(8);
+    }
+  });
+
+  it("puts each label at the middle of its segment", () => {
+    expect(segmentMidDeg(0)).toBe(SEGMENT_DEG / 2);
+    expect(segmentMidDeg(WHEEL.length - 1)).toBe(360 - SEGMENT_DEG / 2);
   });
 });

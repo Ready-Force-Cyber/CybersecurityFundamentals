@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Wrangler scratch files. Its local bundles contain the server-only answer key.
+.wrangler/

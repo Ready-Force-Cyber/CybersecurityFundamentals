@@ -5,7 +5,8 @@
 // RoomDO) can share it and it can be tested without a server. The caller owns
 // randomness — pass an `rng` to make a spin deterministic in tests.
 
-export type WheelSegmentKind = "points" | "double" | "lose_turn" | "bankrupt";
+/** `hint` is on the solo wheel only; the class wheel never lands on it. */
+export type WheelSegmentKind = "points" | "double" | "lose_turn" | "bankrupt" | "hint";
 
 export interface WheelSegment {
   id: string;
@@ -136,9 +137,9 @@ export function assignTeam(teams: Team[], teamSizes: Record<string, number>): st
 }
 
 /** Spin the wheel. `rng` returns [0,1); injectable so tests are deterministic. */
-export function spinWheel(rng: () => number = Math.random): WheelSegment {
-  const idx = Math.min(WHEEL.length - 1, Math.floor(rng() * WHEEL.length));
-  return WHEEL[idx];
+export function spinWheel(rng: () => number = Math.random, wheel: WheelSegment[] = WHEEL): WheelSegment {
+  const idx = Math.min(wheel.length - 1, Math.floor(rng() * wheel.length));
+  return wheel[idx];
 }
 
 export const activeTeam = (s: GameShowState): Team | null => s.teams[s.turnIndex] ?? null;
@@ -188,6 +189,17 @@ export function applySpin(state: GameShowState, segment: WheelSegment, questionI
         questionId: null,
         doubleNext: true,
         lastOutcome: `${team.name} doubles their next question.`,
+      };
+
+    case "hint":
+      // Solo only. The hint itself is fetched by the player's screen; here it
+      // is a spin with no question, like the other word segments.
+      return {
+        ...state,
+        spin: segment,
+        phase: "resolved",
+        questionId: null,
+        lastOutcome: `${team.name} earned a hint.`,
       };
 
     case "points":
@@ -279,6 +291,43 @@ export function winningTeams(s: GameShowState): Team[] {
 // set of questions being practised rather than a number of rounds.
 
 export const SOLO_PLAYER_ID = "solo";
+
+/**
+ * The solo wheel. It is the class wheel with one change: "Lose a Turn" means
+ * nothing when there is nobody to lose the turn to, so that segment is a Hint,
+ * which takes one wrong answer off the learner's next question. The segment
+ * keeps its place, so both wheels have the same geometry.
+ */
+export const SOLO_WHEEL: WheelSegment[] = WHEEL.map((seg) =>
+  seg.kind === "lose_turn" ? { id: "hint1", kind: "hint", value: 0, label: "Hint" } : seg,
+);
+
+/**
+ * What a Setback costs in solo play. A solo mission can be three questions
+ * long, so the class penalty could leave a learner who got every answer right
+ * with almost nothing. A small cost keeps the segment a setback without
+ * letting luck outweigh the answers.
+ */
+export const SOLO_SETBACK_PENALTY = 100;
+
+/**
+ * Apply a spin of the solo wheel. The same as the class game except for the
+ * Setback, which costs less and leaves an armed Double alone: in solo play
+ * luck should not take away something the learner has not used yet.
+ */
+export function applySoloSpin(state: GameShowState, segment: WheelSegment, questionId: string | null): GameShowState {
+  const team = activeTeam(state);
+  if (!team || state.phase === "final" || segment.kind !== "bankrupt") return applySpin(state, segment, questionId);
+  const lost = Math.min(team.score, SOLO_SETBACK_PENALTY);
+  return {
+    ...state,
+    spin: segment,
+    phase: "resolved",
+    questionId: null,
+    teams: state.teams.map((t) => (t.id === team.id ? { ...t, score: t.score - lost } : t)),
+    lastOutcome: lost ? `Setback! You lost ${lost} points.` : "Setback! You had no points to lose.",
+  };
+}
 
 /** A one-player game. The single "team" is the learner. */
 export function createSoloGameShowState(): GameShowState {

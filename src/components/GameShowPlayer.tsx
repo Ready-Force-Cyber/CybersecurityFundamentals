@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { CheckCircle2, AlertCircle, Users } from "lucide-react";
+import { CheckCircle2, AlertCircle, Home, Users } from "lucide-react";
 import { cn } from "../lib/utils";
 import { winningTeams } from "../lib/gameshow";
 import type { GameShowView } from "../lib/api";
@@ -28,6 +28,10 @@ export interface GameShowPlayerProps {
   /** Set once anyone on the team has answered this question. */
   answered: boolean;
   onAnswer: (option: string) => void;
+  /** The session has ended, including when the instructor ends it early. */
+  finished?: boolean;
+  /** Leave the finished game and go home. */
+  onExit?: () => void;
 }
 
 export function GameShowPlayer({
@@ -38,14 +42,19 @@ export function GameShowPlayer({
   submitting,
   answered,
   onAnswer,
+  finished = false,
+  onExit,
 }: GameShowPlayerProps) {
   const activeTeam = gameshow.teams[gameshow.turnIndex];
   const myTeam = gameshow.teams.find((t) => t.id === myTeamId);
   const myTurn = !!myTeamId && activeTeam?.id === myTeamId;
   const tc = teamClass(myTeam?.color);
   const question = gameshow.question;
-  const canAnswer = myTurn && gameshow.phase === "question" && !!question && !answered;
-  const over = gameshow.phase === "final";
+  // Over when every round has been played, or when the instructor ends the
+  // session early (the phase then never reaches "final").
+  const over = gameshow.phase === "final" || finished;
+  const endedEarly = finished && gameshow.phase !== "final";
+  const canAnswer = !over && myTurn && gameshow.phase === "question" && !!question && !answered;
   const winners = over ? winningTeams(gameshow as never) : [];
   const iWon = winners.some((w) => w.id === myTeamId);
 
@@ -54,12 +63,12 @@ export function GameShowPlayer({
       {/* Who am I, and whose turn is it */}
       <div className={cn("rounded-2xl border p-4 flex items-center justify-between gap-3", tc.bg, tc.border)}>
         <div className="min-w-0">
-          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-400">Your team</p>
+          <p className="text-xs font-bold uppercase tracking-[0.2em] text-slate-400">Your team</p>
           <p className={cn("text-xl font-black truncate", tc.text)}>{myTeam?.name ?? "—"}</p>
           {playerName && <p className="text-xs text-slate-400 truncate">Playing as {playerName}</p>}
         </div>
         <div className="text-right shrink-0">
-          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-400">Score</p>
+          <p className="text-xs font-bold uppercase tracking-[0.2em] text-slate-400">Score</p>
           <p className="text-2xl font-black font-mono text-white">{myTeam?.score ?? 0}</p>
         </div>
       </div>
@@ -74,7 +83,9 @@ export function GameShowPlayer({
         aria-live="polite"
       >
         {over
-          ? "Game over — final scores are on the board"
+          ? endedEarly
+            ? "Your instructor has ended the game"
+            : "Game over — final scores are on the board"
           : myTurn
             ? "Your team's turn"
             : `${activeTeam?.name ?? "Another team"}'s turn — watch the board`}
@@ -88,7 +99,7 @@ export function GameShowPlayer({
             iWon ? "bg-amber-400/10 border-amber-400/40" : "bg-white/5 border-white/10",
           )}
         >
-          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-400">Final</p>
+          <p className="text-xs font-bold uppercase tracking-[0.2em] text-slate-400">Final</p>
           <p className="text-2xl font-black text-white">
             {winners.length === 0
               ? "No points scored"
@@ -101,6 +112,14 @@ export function GameShowPlayer({
               {iWon ? "That's your team — nice work." : `${myTeam?.name ?? "Your team"} finished on ${myTeam?.score ?? 0}.`}
             </p>
           )}
+          {onExit && (
+            <button
+              onClick={onExit}
+              className="mt-3 inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-white text-black font-bold hover:bg-slate-200 transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-white/50"
+            >
+              <Home className="w-5 h-5" aria-hidden="true" /> Back to home
+            </button>
+          )}
         </div>
       ) : gameshow.phase === "question" && question ? (
         <div className="space-y-4">
@@ -109,7 +128,7 @@ export function GameShowPlayer({
               {gameshow.spin?.label}
               {gameshow.doubleNext ? " ×2" : ""}
             </span>
-            <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
+            <span className="text-xs font-bold uppercase tracking-widest text-slate-500">
               {String(question.concept ?? "").replace(/_/g, " ")}
             </span>
           </div>

@@ -15,6 +15,7 @@ import {
   Siren,
   Trophy,
   Users,
+  Gauge,
 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { CONCEPTS, CONCEPT_BLURBS, CONCEPT_ICON_COMPONENTS } from "./SoloMap";
@@ -507,24 +508,32 @@ function WaysToPlaySlide({ v, onJoinClass, onPracticeSolo }: SlideProps) {
   const ways = [
     { icon: Users, title: "Live Quiz", text: "Your class answers together against the clock, with a live leaderboard." },
     { icon: Trophy, title: "Game Show", text: "Teams spin the wheel on the projector and race to answer." },
+    { icon: Gauge, title: "Close Call", text: "Guess the cyber number. Closest without going over wins the round." },
     { icon: MapIcon, title: "Solo Practice", text: "Work through the skills map at your own pace, any time." },
   ];
   return (
     <div className="flex flex-col gap-3 sm:gap-4 h-full">
       <motion.div variants={v.item} className="rounded-3xl bg-white px-6 py-5 sm:px-8 sm:py-6">
-        <p className="text-xs font-bold uppercase tracking-[0.2em] text-blue-600">Three ways to play</p>
+        <p className="text-xs font-bold uppercase tracking-[0.2em] text-blue-600">Four ways to play</p>
         <h2 className="mt-1 text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900 leading-tight">
           <Words text="Pick how you want to learn" v={v} />
         </h2>
       </motion.div>
-      <motion.ul variants={v.group} className="flex-1 grid md:grid-cols-3 gap-3 sm:gap-4">
+      {/* Four cards in a 2×2 grid (compact stacked cards on phones, icon beside
+          the text on tablets), and one row of four on wide screens. Kept short
+          so this slide doesn't make the whole slideshow taller. */}
+      <motion.ul variants={v.group} className="flex-1 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         {ways.map(({ icon: Icon, title, text }) => (
-          <motion.li key={title} variants={v.item} className="rounded-3xl bg-slate-950 p-4 md:p-6 grid grid-cols-[auto_1fr] md:flex md:flex-col gap-x-3 gap-y-1 md:gap-3 items-center md:items-start">
-            <span className="row-span-2 w-11 h-11 md:w-12 md:h-12 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center">
-              <Icon className="w-6 h-6" aria-hidden="true" />
+          <motion.li
+            key={title}
+            variants={v.item}
+            className="rounded-3xl bg-slate-950 p-3 sm:p-4 lg:p-5 flex flex-col sm:grid sm:grid-cols-[auto_1fr] lg:flex lg:flex-col gap-2 sm:gap-x-3 sm:gap-y-1 lg:gap-3 items-start sm:items-center lg:items-start"
+          >
+            <span className="sm:row-span-2 w-10 h-10 sm:w-11 sm:h-11 lg:w-12 lg:h-12 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center">
+              <Icon className="w-5 h-5 sm:w-6 sm:h-6" aria-hidden="true" />
             </span>
-            <span className="text-white text-lg md:text-xl font-bold">{title}</span>
-            <span className="text-slate-300 text-sm leading-relaxed">{text}</span>
+            <span className="text-white text-base sm:text-lg lg:text-xl font-bold">{title}</span>
+            <span className="text-slate-300 text-xs sm:text-sm leading-snug sm:leading-relaxed">{text}</span>
           </motion.li>
         ))}
       </motion.ul>
@@ -539,7 +548,7 @@ const SLIDES: { label: string; render: (p: SlideProps) => ReactNode }[] = [
   { label: "Learn cybersecurity by playing", render: (p) => <IntroSlide {...p} /> },
   { label: "The five core concepts", render: (p) => <ConceptsSlide {...p} /> },
   { label: "What you'll be able to do", render: (p) => <OutcomesSlide {...p} /> },
-  { label: "Three ways to play", render: (p) => <WaysToPlaySlide {...p} /> },
+  { label: "Four ways to play", render: (p) => <WaysToPlaySlide {...p} /> },
 ];
 
 // ---------------------------------------------------------------------------
@@ -660,7 +669,7 @@ export function HomeHero({ onJoinClass, onPracticeSolo }: HomeHeroProps) {
         >
           <ChevronLeft className="w-5 h-5" aria-hidden="true" />
         </button>
-        <div className="flex items-center gap-2" role="group" aria-label="Choose a slide">
+        <div className="flex items-center" role="group" aria-label="Choose a slide">
           {SLIDES.map((s, i) => {
             const active = i === index;
             return (
@@ -669,11 +678,15 @@ export function HomeHero({ onJoinClass, onPracticeSolo }: HomeHeroProps) {
                 onClick={() => go(i)}
                 aria-label={`Slide ${i + 1}: ${s.label}`}
                 aria-current={active ? "true" : undefined}
-                className={cn(
-                  "relative h-2.5 rounded-full overflow-hidden transition-all focus:outline-none focus-visible:ring-4 focus-visible:ring-white/50",
-                  active ? "w-12 bg-white/30" : "w-2.5 bg-white/40 hover:bg-white/70",
-                )}
+                // The dot is small, but the button around it is a 24px tap target.
+                className="group h-6 min-w-6 px-[3px] flex items-center justify-center rounded-full focus:outline-none focus-visible:ring-4 focus-visible:ring-white/50"
               >
+                <span
+                  className={cn(
+                    "relative block h-2.5 rounded-full overflow-hidden transition-all",
+                    active ? "w-12 bg-white/30" : "w-2.5 bg-white/40 group-hover:bg-white/70",
+                  )}
+                >
                 {/* Progress toward the next slide; finishing it moves on */}
                 {active && (
                   <span
@@ -687,6 +700,7 @@ export function HomeHero({ onJoinClass, onPracticeSolo }: HomeHeroProps) {
                     onAnimationEnd={() => go(index + 1)}
                   />
                 )}
+                </span>
               </button>
             );
           })}

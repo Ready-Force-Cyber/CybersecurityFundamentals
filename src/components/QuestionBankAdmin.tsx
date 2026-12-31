@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle,
+  BadgeCheck,
   Check,
   CheckCircle2,
+  ChevronRight,
   Eye,
   Pencil,
   Plus,
@@ -17,6 +19,17 @@ import type { ConceptId, Question } from "../constants";
 import { api } from "../lib/api";
 import { cn } from "../lib/utils";
 import { QUESTION_LIMITS, validateQuestion } from "../lib/bank-edits";
+import {
+  matchesReview,
+  missLabel,
+  missLevel,
+  missStatsById,
+  reviewedCount,
+  sortBank,
+  type BankSort,
+  type MissStat,
+  type ReviewFilter,
+} from "../lib/bank-view";
 import { CONCEPTS } from "./SoloMap";
 
 type Difficulty = Question["difficulty"];
@@ -70,9 +83,20 @@ const draftFrom = (q: Question): Draft => {
   };
 };
 
-/** The draft as the server expects it. Standards are kept when editing. */
+/** How loudly a miss rate is shown. The words carry it; colour only helps. */
+const MISS_CHIP = {
+  high: "bg-rose-50 text-rose-700 border-rose-200",
+  medium: "bg-amber-50 text-amber-800 border-amber-200",
+  low: "bg-slate-50 text-slate-600 border-slate-200",
+} as const;
+
+/**
+ * The draft as the server expects it. Standards are kept when editing, and so
+ * is the reviewed mark: the server takes it off if the question changed.
+ */
 const draftToQuestion = (d: Draft, original?: Question) => ({
   ...(original?.standards ? { standards: original.standards } : {}),
+  ...(original?.reviewed ? { reviewed: true } : {}),
   id: d.id,
   concept: d.concept,
   type: "mcq" as const,
@@ -93,7 +117,8 @@ interface QuestionBankAdminProps {
 
 /**
  * The instructor's question bank: see every question with its answer, add,
- * edit and remove them, and reload from the server to confirm a change stuck.
+ * edit and remove them, mark the ones that have been reviewed, see which a
+ * class missed most, and reload from the server to confirm a change stuck.
  * Every change goes to the server one question at a time, and the list then
  * shows the bank exactly as the server returned it.
  */
@@ -101,6 +126,12 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
   const [conceptFilter, setConceptFilter] = useState<ConceptId | "all">("all");
   const [difficultyFilter, setDifficultyFilter] = useState<Difficulty | "all">("all");
   const [search, setSearch] = useState("");
+  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("all");
+  const [sort, setSort] = useState<BankSort>("bank");
+  // Questions are listed closed (just the question); these ones are open.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  // How often a class missed each question, from sessions still on record.
+  const [missStats, setMissStats] = useState<Map<string, MissStat>>(() => new Map());
 
   const [draft, setDraft] = useState<Draft | null>(null);
   const [preview, setPreview] = useState(false);
@@ -141,18 +172,42 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
     return table;
   }, [questions]);
 
+  const loadMissStats = useCallback(async () => {
+    try {
+      const metrics = await api.getMetrics();
+      setMissStats(missStatsById(metrics?.questionStats));
+    } catch {
+      // The bank works without miss rates; they just aren't shown.
+    }
+  }, []);
+  useEffect(() => {
+    void loadMissStats();
+  }, [loadMissStats]);
+
   const visible = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return questions.filter(
+    const matching = questions.filter(
       (q) =>
         (conceptFilter === "all" || q.concept === conceptFilter) &&
         (difficultyFilter === "all" || q.difficulty === difficultyFilter) &&
+        matchesReview(q, reviewFilter) &&
         (!needle ||
           q.question.toLowerCase().includes(needle) ||
           q.options?.some((o) => o.toLowerCase().includes(needle)) ||
           q.explanation.toLowerCase().includes(needle)),
     );
-  }, [questions, conceptFilter, difficultyFilter, search]);
+    return sortBank(matching, sort, missStats);
+  }, [questions, conceptFilter, difficultyFilter, reviewFilter, search, sort, missStats]);
+
+  const reviewed = useMemo(() => reviewedCount(questions), [questions]);
+  const allOpen = visible.length > 0 && visible.every((q) => expanded.has(q.id));
+  const toggleOpen = (id: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   const openEditor = (next: Draft) => {
     setDraft(next);
@@ -174,6 +229,7 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
       const data = await api.getQuestions();
       onQuestionsChange(data.questions as Question[]);
       setLastSynced(new Date());
+      void loadMissStats();
       setStatus({ kind: "success", text: `Reloaded from the server: ${data.questions.length} questions.` });
     } catch (e) {
       setStatus({ kind: "error", text: `Couldn't reload the bank. ${(e as Error).message}` });
@@ -201,20 +257,47 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
       const saved = result.question as Question;
       onQuestionsChange(result.questions as Question[]);
       setLastSynced(new Date());
+      // An edit that changed the question takes its reviewed mark off.
+      const lostMark = Boolean(original?.reviewed) && !saved.reviewed;
       setStatus({
         kind: "success",
         text: draft.id
-          ? `Saved changes to “${saved.question}”.`
+          ? `Saved changes to “${saved.question}”.${lostMark ? " It changed, so it is no longer marked reviewed." : ""}`
           : `Added “${saved.question}” to ${conceptName(saved.concept)} (${saved.difficulty}). The bank now has ${result.questions.length} questions.`,
       });
       // Make sure the filters don't hide the question just saved.
       if (conceptFilter !== "all" && conceptFilter !== saved.concept) setConceptFilter("all");
       if (difficultyFilter !== "all" && difficultyFilter !== saved.difficulty) setDifficultyFilter("all");
+      if (!matchesReview(saved, reviewFilter)) setReviewFilter("all");
       setSearch("");
       closeEditor();
+      // Show it open, so the saved options and explanation can be checked.
+      setExpanded((prev) => new Set(prev).add(saved.id));
       setHighlightId(saved.id);
     } catch (e) {
       setFormError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Put the reviewed mark on a question, or take it off. Nothing else changes. */
+  const markReviewed = async (q: Question, on: boolean) => {
+    setBusy(true);
+    try {
+      const { reviewed: _was, ...rest } = q;
+      const result = await api.updateQuestion(q.id, on ? { ...rest, reviewed: true } : rest);
+      onQuestionsChange(result.questions as Question[]);
+      setLastSynced(new Date());
+      const done = reviewedCount(result.questions as Question[]);
+      setStatus({
+        kind: "success",
+        text: on
+          ? `Marked “${q.question}” as reviewed. ${done} of ${result.questions.length} reviewed.`
+          : `Took the reviewed mark off “${q.question}”.`,
+      });
+    } catch (e) {
+      setStatus({ kind: "error", text: `Couldn't save the reviewed mark. ${(e as Error).message}` });
     } finally {
       setBusy(false);
     }
@@ -255,7 +338,8 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
     }
   };
 
-  const filtered = conceptFilter !== "all" || difficultyFilter !== "all" || search.trim() !== "";
+  const filtered =
+    conceptFilter !== "all" || difficultyFilter !== "all" || reviewFilter !== "all" || search.trim() !== "";
 
   return (
     <div className="flex flex-col gap-6">
@@ -688,11 +772,23 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
           <option value="medium">Medium</option>
           <option value="hard">Hard</option>
         </select>
+        <label htmlFor="qb-filter-review" className="sr-only">Filter by review</label>
+        <select
+          id="qb-filter-review"
+          value={reviewFilter}
+          onChange={(e) => setReviewFilter(e.target.value as ReviewFilter)}
+          className="px-3 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+        >
+          <option value="all">Reviewed or not</option>
+          <option value="needs-review">Needs review ({questions.length - reviewed})</option>
+          <option value="reviewed">Reviewed ({reviewed})</option>
+        </select>
         {filtered && (
           <button
             onClick={() => {
               setConceptFilter("all");
               setDifficultyFilter("all");
+              setReviewFilter("all");
               setSearch("");
             }}
             className="px-3 py-2.5 text-sm font-bold text-blue-700 hover:bg-blue-50 rounded-xl"
@@ -701,14 +797,46 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
           </button>
         )}
       </div>
-      <p className="text-sm text-slate-500 -mt-3" aria-live="polite">
-        Showing {visible.length} of {questions.length} questions
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 -mt-3">
+        <p className="text-sm text-slate-500" aria-live="polite" data-testid="qb-count">
+          Showing {visible.length} of {questions.length} questions · {reviewed} of {questions.length} reviewed
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <label htmlFor="qb-sort" className="sr-only">Order</label>
+          <select
+            id="qb-sort"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as BankSort)}
+            className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+          >
+            <option value="bank">Bank order</option>
+            <option value="most-missed" disabled={missStats.size === 0}>
+              Most missed first{missStats.size === 0 ? " (no class answers yet)" : ""}
+            </option>
+          </select>
+          <button
+            onClick={() => setExpanded(allOpen ? new Set() : new Set(visible.map((q) => q.id)))}
+            disabled={visible.length === 0}
+            aria-pressed={allOpen}
+            data-testid="qb-expand-all"
+            className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm font-bold text-slate-700 disabled:opacity-50"
+          >
+            {allOpen ? "Close all" : "Open all"}
+          </button>
+        </div>
+      </div>
+      {missStats.size > 0 && (
+        <p className="text-xs text-slate-500 -mt-3">
+          Miss rates come from the class sessions still on record. Sessions are kept for 24 hours.
+        </p>
+      )}
 
-      {/* The questions */}
-      <ul className="grid grid-cols-1 gap-4">
+      {/* The questions: closed by default, so the list can be scanned. */}
+      <ul className="grid grid-cols-1 gap-2.5">
         {visible.map((q) => {
           const confirming = confirmRemoveId === q.id;
+          const open = expanded.has(q.id);
+          const miss = missStats.get(q.id);
           return (
             <li
               key={q.id}
@@ -716,13 +844,14 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
                 if (el) cardRefs.current.set(q.id, el);
                 else cardRefs.current.delete(q.id);
               }}
+              data-testid="qb-question"
               className={cn(
-                "p-5 sm:p-6 bg-white border rounded-3xl shadow-sm space-y-4 transition-all duration-500",
+                "p-4 sm:px-5 bg-white border rounded-2xl shadow-sm space-y-3 transition-all duration-500",
                 highlightId === q.id ? "border-emerald-400 ring-4 ring-emerald-200" : "border-slate-200",
               )}
             >
-              <div className="flex items-start justify-between gap-4">
-                <div className="space-y-2 min-w-0">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-x-4 gap-y-2">
+                <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="px-2.5 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[11px] rounded-full">
                       {conceptName(q.concept)}
@@ -730,6 +859,14 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
                     <span className={cn("px-2.5 py-0.5 border font-bold text-[11px] uppercase tracking-wider rounded-full", DIFFICULTY_CHIP[q.difficulty])}>
                       {q.difficulty}
                     </span>
+                    {miss && (
+                      <span
+                        data-testid="qb-miss"
+                        className={cn("px-2.5 py-0.5 border font-bold text-[11px] rounded-full", MISS_CHIP[missLevel(miss)])}
+                      >
+                        {missLabel(miss)}
+                      </span>
+                    )}
                     {highlightId === q.id && (
                       <span className="px-2.5 py-0.5 bg-emerald-600 text-white font-bold text-[11px] uppercase tracking-wider rounded-full">
                         Saved
@@ -737,9 +874,38 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
                     )}
                     <span className="font-mono text-[11px] text-slate-400">{q.id}</span>
                   </div>
-                  <h4 className="text-lg font-bold text-slate-900">{q.question}</h4>
+                  <h4>
+                    <button
+                      onClick={() => toggleOpen(q.id)}
+                      aria-expanded={open}
+                      aria-controls={`qb-detail-${q.id}`}
+                      className="w-full flex items-start gap-2 text-left text-base font-bold text-slate-900 rounded-lg hover:text-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+                    >
+                      <ChevronRight
+                        className={cn("w-5 h-5 mt-0.5 shrink-0 text-slate-400 motion-safe:transition-transform", open && "rotate-90")}
+                        aria-hidden="true"
+                      />
+                      <span className="min-w-0">{q.question}</span>
+                    </button>
+                  </h4>
                 </div>
-                <div className="flex gap-1 shrink-0">
+                <div className="flex items-center gap-1 shrink-0 self-end sm:self-start">
+                  <button
+                    onClick={() => void markReviewed(q, !q.reviewed)}
+                    disabled={busy}
+                    aria-pressed={q.reviewed === true}
+                    aria-label={q.reviewed ? `Reviewed. Take the mark off: ${q.question}` : `Mark as reviewed: ${q.question}`}
+                    data-testid="qb-review"
+                    className={cn(
+                      "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-colors disabled:opacity-50",
+                      q.reviewed
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100"
+                        : "bg-white border-slate-200 text-slate-600 hover:text-emerald-800 hover:border-emerald-200",
+                    )}
+                  >
+                    <BadgeCheck className="w-4 h-4" aria-hidden="true" />
+                    {q.reviewed ? "Reviewed" : "Mark reviewed"}
+                  </button>
                   <button
                     onClick={() => openEditor(draftFrom(q))}
                     disabled={busy}
@@ -759,29 +925,33 @@ export function QuestionBankAdmin({ questions, onQuestionsChange }: QuestionBank
                 </div>
               </div>
 
-              <ul className="grid sm:grid-cols-2 gap-2">
-                {q.options?.map((opt, i) => {
-                  const correct = opt === q.correctAnswer;
-                  return (
-                    <li
-                      key={i}
-                      className={cn(
-                        "flex items-start gap-2 px-3 py-2 text-sm rounded-lg border",
-                        correct ? "bg-emerald-50 border-emerald-200 text-emerald-800 font-semibold" : "bg-slate-50 border-slate-200 text-slate-600",
-                      )}
-                    >
-                      {correct && <Check className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />}
-                      <span>
-                        {opt}
-                        {correct && <span className="sr-only"> (correct answer)</span>}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-              <p className="text-sm text-slate-600">
-                <span className="font-bold text-slate-800">Explanation:</span> {q.explanation}
-              </p>
+              {open && (
+                <div id={`qb-detail-${q.id}`} className="space-y-3 sm:pl-7">
+                  <ul className="grid sm:grid-cols-2 gap-2">
+                    {q.options?.map((opt, i) => {
+                      const correct = opt === q.correctAnswer;
+                      return (
+                        <li
+                          key={i}
+                          className={cn(
+                            "flex items-start gap-2 px-3 py-2 text-sm rounded-lg border",
+                            correct ? "bg-emerald-50 border-emerald-200 text-emerald-800 font-semibold" : "bg-slate-50 border-slate-200 text-slate-600",
+                          )}
+                        >
+                          {correct && <Check className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />}
+                          <span>
+                            {opt}
+                            {correct && <span className="sr-only"> (correct answer)</span>}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <p className="text-sm text-slate-600">
+                    <span className="font-bold text-slate-800">Explanation:</span> {q.explanation}
+                  </p>
+                </div>
+              )}
 
               {confirming && (
                 <div role="alertdialog" aria-label="Confirm removal" className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 rounded-2xl bg-rose-50 border border-rose-200">

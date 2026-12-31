@@ -166,3 +166,57 @@
   animation-timing-function: linear;
   animation-fill-mode: forwards;
 }
+
+/* Waiting-room music button: four little equaliser bars */
+.music-bar {
+  height: 100%;
+  transform-origin: bottom;
+  animation: music-bar 0.9s ease-in-out infinite alternate;
+}
+@keyframes music-bar {
+  0% { transform: scaleY(0.3); }
+  100% { transform: scaleY(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .music-bar { animation: none; transform: scaleY(0.7); }
+}
+
+/* ---- Printing the completion certificate ---------------------------------
+   The certificate is rendered straight into <body> (components/Certificate.tsx).
+   When it is open, printing shows that sheet alone on one landscape page. */
+@page certificate {
+  size: landscape;
+  margin: 0.4in;
+}
+@media print {
+  body:has(.certificate-portal) > *:not(.certificate-portal) {
+    display: none !important;
+  }
+  body:has(.certificate-portal) {
+    background: #fff !important;
+    overflow: visible !important;
+  }
+  .certificate-portal {
+    position: static !important;
+    overflow: visible !important;
+    background: none !important;
+    backdrop-filter: none !important;
+  }
+  .certificate-portal .certificate-controls {
+    display: none !important;
+  }
+  .certificate-portal .certificate-frame {
+    display: block !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+  }
+  .certificate-portal .certificate-sheet {
+    page: certificate;
+    max-width: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}

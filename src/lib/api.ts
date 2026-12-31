@@ -1,3 +1,6 @@
+import type { CloseCallView } from "./closecall";
+import type { QuizReviewItem } from "./quiz";
+
 // Client for the app server's session API. Replaces direct Firestore access,
 // so the host/join/play loop runs without any Firebase security rules.
 
@@ -11,6 +14,8 @@ export interface RoomPlayer {
   id: string;
   name: string;
   score: number;
+  /** Live quiz: how many questions this player has answered. */
+  answered?: number;
 }
 /** A question as sent to clients — deliberately without the answer key. */
 export interface PublicQuestion {
@@ -28,6 +33,11 @@ export interface AnswerReveal {
   correct: boolean;
   correctAnswer: string;
   explanation: string;
+}
+
+/** A solo-practice hint: one wrong option to cross out, or none. */
+export interface AnswerHint {
+  remove: string | null;
 }
 
 /** The server's reply when a live-quiz player asks for their question. */
@@ -59,14 +69,18 @@ export interface GameShowView {
 export interface RoomState {
   code: string;
   status: "waiting" | "started" | "finished";
-  mode?: "quiz" | "gameshow";
+  mode?: "quiz" | "gameshow" | "closecall";
   difficulty: string;
   questionCount: number;
   timePerQuestion: number;
   endTime: number;
   hostName: string;
   players: RoomPlayer[];
+  /** Live quiz: how many questions each player gets, once started. */
+  quizTotal?: number;
   gameshow?: GameShowView;
+  /** Close Call: the round in play, without its answer until revealed. */
+  closecall?: CloseCallView;
 }
 
 async function req(path: string, options: RequestInit = {}, auth = false) {
@@ -99,6 +113,9 @@ export const api = {
   login: (password: string): Promise<{ token: string }> =>
     req("/api/auth/login", { method: "POST", body: JSON.stringify({ password }) }),
 
+  /** Revoke this instructor token on the server. */
+  logout: (): Promise<{ ok: true }> => req("/api/auth/logout", { method: "POST", body: "{}" }, true),
+
   // Sends the instructor token when there is one: students get the bank
   // without answers, a signed-in instructor gets the full records to edit.
   getQuestions: (): Promise<{ questions: any[] }> => req("/api/questions", {}, true),
@@ -106,6 +123,10 @@ export const api = {
   /** Grade one solo-practice answer on the server. Nothing is recorded. */
   checkAnswer: (questionId: string, answer: string): Promise<AnswerReveal> =>
     req("/api/questions/check", { method: "POST", body: JSON.stringify({ questionId, answer }) }),
+
+  /** Ask the server for a solo-practice hint: one wrong option to cross out. */
+  getHint: (questionId: string): Promise<AnswerHint> =>
+    req("/api/questions/hint", { method: "POST", body: JSON.stringify({ questionId }) }),
 
   /** Restore the built-in question bank (instructor only). */
   resetQuestions: (): Promise<{ questions: any[] }> =>
@@ -132,7 +153,7 @@ export const api = {
     questionCount: number;
     timePerQuestion: number;
     hostName?: string;
-    mode?: "quiz" | "gameshow";
+    mode?: "quiz" | "gameshow" | "closecall";
     teamCount?: number;
     rounds?: number;
   }): Promise<{ code: string }> =>
@@ -158,6 +179,35 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ playerId, playerToken, answer }),
     }),
+
+  // ---- Close Call -------------------------------------------------------
+  /** A player locks in (or changes) their guess for the round in play. */
+  closeCallGuess: (
+    code: string,
+    playerId: string,
+    playerToken: string,
+    guess: number,
+  ): Promise<{ guess: number; room: RoomState }> =>
+    req(`/api/session/${code}/closecall/guess`, {
+      method: "POST",
+      body: JSON.stringify({ playerId, playerToken, guess }),
+    }),
+
+  /** Host closes guessing and reveals the answer. */
+  closeCallReveal: (code: string): Promise<RoomState> =>
+    req(`/api/session/${code}/closecall/reveal`, { method: "POST", body: "{}" }, true),
+
+  /** Host moves to the next item (or ends the game after the last). */
+  closeCallNext: (code: string): Promise<RoomState> =>
+    req(`/api/session/${code}/closecall/next`, { method: "POST", body: "{}" }, true),
+
+  /** The instructor removes a player from the session. */
+  removePlayer: (code: string, playerId: string): Promise<RoomState> =>
+    req(`/api/session/${code}/remove`, { method: "POST", body: JSON.stringify({ playerId }) }, true),
+
+  /** A student leaves before the session starts (e.g. they joined the wrong class). */
+  leaveSession: (code: string, playerId: string, playerToken: string): Promise<{ ok: true }> =>
+    req(`/api/session/${code}/leave`, { method: "POST", body: JSON.stringify({ playerId, playerToken }) }),
 
   listSessions: (): Promise<{ sessions: any[] }> => req("/api/sessions", {}, true),
 
@@ -198,14 +248,27 @@ export const api = {
     playerId: string,
     playerToken: string,
     answer: string,
-  ): Promise<AnswerReveal & { timedOut: boolean; awarded: number; score: number; done: boolean }> =>
+  ): Promise<{ correct: boolean; timedOut: boolean; awarded: number; score: number; done: boolean }> =>
     req(`/api/session/${code}/quiz/answer`, {
       method: "POST",
       body: JSON.stringify({ playerId, playerToken, answer }),
     }),
 
-  getMetrics: (): Promise<any> => req("/api/metrics", {}, true),
+  /**
+   * This player's review: each question, their answer, the right answer and
+   * the explanation. 409 (pending) until the whole session is over.
+   */
+  quizReview: (code: string, playerId: string, playerToken: string): Promise<{ items: QuizReviewItem[] }> =>
+    req(`/api/session/${code}/quiz/review`, {
+      method: "POST",
+      body: JSON.stringify({ playerId, playerToken }),
+    }),
 
-  analyzeMetrics: (metrics: any): Promise<{ suggestions: { title: string; description: string }[] }> =>
-    req("/api/metrics/analyze", { method: "POST", body: JSON.stringify({ metrics }) }, true),
+  /** Class results: every session on record, or one when a code is given. */
+  getMetrics: (session?: string): Promise<any> =>
+    req(`/api/metrics${session ? `?session=${encodeURIComponent(session)}` : ""}`, {}, true),
+
+  /** AI teaching suggestions. The server builds an anonymous summary itself. */
+  analyzeMetrics: (session?: string): Promise<{ suggestions: { title: string; description: string }[] }> =>
+    req("/api/metrics/analyze", { method: "POST", body: JSON.stringify(session ? { session } : {}) }, true),
 };
