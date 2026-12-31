@@ -48,6 +48,8 @@ import {
 } from "./lib/campaign";
 import { standardsFor, standardsCoverage } from "./lib/standards";
 import { SoloMap, CONCEPTS } from "./components/SoloMap";
+import { DifficultyShift, useDifficultyShift } from "./components/DifficultyShift";
+import { DIFFICULTY_THEMES } from "./lib/difficulty-theme";
 import { AboutReadyForce } from "./components/AboutReadyForce";
 import { GameShowHost } from "./components/GameShowHost";
 import { GameShowPlayer } from "./components/GameShowPlayer";
@@ -161,6 +163,8 @@ export default function App() {
   const [retryQuestions, setRetryQuestions] = useState<Question[] | null>(null);
   // Solo practice settings, independent of the hosted-session difficulty.
   const [soloDifficulty, setSoloDifficulty] = useState<SoloDifficulty>("all");
+  // Tier-change sequence for the instructor's difficulty selector.
+  const { shift: difficultyShift, trigger: triggerDifficultyShift } = useDifficultyShift();
   // True while playing an all-topics round rather than a single skill.
   const [soloAllTopics, setSoloAllTopics] = useState(false);
 
@@ -993,6 +997,8 @@ export default function App() {
         </div>
       )}
 
+      <DifficultyShift shift={difficultyShift} />
+
       <main className="relative z-10 w-full max-w-5xl mx-auto px-4 py-8 lg:py-12 flex flex-col flex-1">
         <AnimatePresence mode="wait">
           {gameState === "campaign" && (
@@ -1388,11 +1394,20 @@ export default function App() {
                         whileHover={{ scale: 1.05 }}
                         whileTap={{ scale: 0.95 }}
                         key={diff}
-                        onClick={() => setDifficultyFilter(diff as any)}
+                        onClick={() => {
+                          const level = diff as SoloDifficulty;
+                          if (level === difficultyFilter) return;
+                          triggerDifficultyShift(
+                            level,
+                            difficultyAvailability(bankQuestions, null)[level],
+                          );
+                          setDifficultyFilter(level);
+                        }}
+                        aria-pressed={difficultyFilter === diff}
                         className={cn(
                           "px-6 py-3 rounded-2xl font-semibold text-sm transition-all shadow-sm",
                           difficultyFilter === diff
-                            ? "bg-blue-600 text-white shadow-md border border-blue-700"
+                            ? cn("border shadow-lg", DIFFICULTY_THEMES[diff as SoloDifficulty].activeButton)
                             : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900",
                         )}
                       >
