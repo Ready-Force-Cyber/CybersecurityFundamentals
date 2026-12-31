@@ -243,8 +243,17 @@ function publicRoom(room: Room) {
     endTime: room.endTime,
     hostName: room.hostName,
     players: [...room.players.values()]
-      .map((p) => ({ id: p.id, name: p.name, score: p.score, teamId: p.teamId }))
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        score: p.score,
+        teamId: p.teamId,
+        // Quiz: how many questions this player has answered (a count only).
+        ...(room.mode === "quiz" ? { answered: p.quiz?.index ?? 0 } : {}),
+      }))
       .sort((a, b) => b.score - a.score),
+    // Quiz: how many questions each player gets, once they are chosen.
+    quizTotal: room.mode === "quiz" ? room.quizQuestions?.length : undefined,
     // Game-show state, including the question currently in play. The correct
     // answer is never sent — answers are graded server-side.
     gameshow: room.gameshow

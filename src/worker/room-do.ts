@@ -94,8 +94,17 @@ function publicRoom(r: RoomRec) {
     endTime: r.endTime,
     hostName: r.hostName,
     players: Object.values(r.players)
-      .map((p) => ({ id: p.id, name: p.name, score: p.score, teamId: p.teamId }))
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        score: p.score,
+        teamId: p.teamId,
+        // Quiz: how many questions this player has answered (a count only).
+        ...(r.mode === "quiz" ? { answered: p.quiz?.index ?? 0 } : {}),
+      }))
       .sort((a, b) => b.score - a.score),
+    // Quiz: how many questions each player gets, once they are chosen.
+    quizTotal: r.mode === "quiz" ? r.quizQuestions?.length : undefined,
     // The in-play question is sent without its answer key — answers are
     // graded in here, so the correct answer never reaches a browser.
     gameshow: r.gameshow

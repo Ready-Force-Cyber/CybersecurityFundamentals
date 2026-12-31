@@ -88,7 +88,7 @@ describe("RoomDO", () => {
     const joined: any = await (await room.fetch(req("join", { name: "Alice" }))).json();
     expect(joined.playerId).toBeTruthy();
     expect(joined.playerToken).toBeTruthy();
-    expect(joined.room.players).toEqual([{ id: joined.playerId, name: "Alice", score: 0 }]);
+    expect(joined.room.players).toEqual([{ id: joined.playerId, name: "Alice", score: 0, answered: 0 }]);
   });
 
   it("rejects joining a finished session", async () => {

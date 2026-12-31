@@ -7,6 +7,7 @@ import {
   Timer,
   Trophy,
   RotateCcw,
+  BarChart3,
   Brain,
   Terminal,
   ChevronRight,
@@ -70,6 +71,8 @@ import { lobbyMusic } from "./lib/lobby-music";
 import { HostPanel } from "./components/admin/HostPanel";
 import { SessionsPanel } from "./components/admin/SessionsPanel";
 import { ReportsPanel } from "./components/admin/ReportsPanel";
+import { ConfirmButton } from "./components/admin/ConfirmButton";
+import { classProgress, progressLabel, setupSummary, timeAdvice } from "./lib/hosting";
 import { SettingsPanel, runSystemCheck } from "./components/admin/SettingsPanel";
 import { JoinCard, CopyJoinLink } from "./components/admin/JoinCard";
 import { summarizeCheck, type CheckResult } from "./lib/system-check";
@@ -127,6 +130,8 @@ interface PlayerData {
   uid: string;
   name: string;
   score: number;
+  /** Live quiz: questions answered so far (the host's progress view). */
+  answered?: number;
   history?: { question: Question; correct: boolean; timeTaken: number }[];
 }
 
@@ -495,7 +500,7 @@ export default function App() {
         if (cancelled) return;
         setRoomData(data);
         setPlayers(
-          data.players.map((p) => ({ uid: p.id, name: p.name, score: p.score })) as PlayerData[],
+          data.players.map((p) => ({ uid: p.id, name: p.name, score: p.score, answered: p.answered })) as PlayerData[],
         );
         if (data.difficulty) {
           setDifficultyFilter(data.difficulty as "all" | "easy" | "medium" | "hard");
@@ -730,21 +735,24 @@ export default function App() {
     }
   };
 
-  const createRoom = async () => {
+  const createRoom = async (overrides?: { timePerQuestion?: number }) => {
     if (!isAdmin || isHosting) return;
+    // "Run it again" keeps a time per question changed on the hosting screen.
+    const perQuestion =
+      typeof overrides?.timePerQuestion === "number" ? overrides.timePerQuestion : prefs.timePerQuestion;
     setHostError("");
     setIsHosting(true);
     // The hosting screens read these, so match them to what's being started.
     setDifficultyFilter(prefs.difficulty);
     setNumberOfQuestions(prefs.questionCount);
-    setTimePerQuestion(prefs.timePerQuestion);
+    setTimePerQuestion(perQuestion);
     setGameShowTeamCount(prefs.teamCount);
     try {
       const { code } = await api.createSession({
         difficulty: prefs.difficulty,
         // Close Call's "questions" are its rounds.
         questionCount: prefs.mode === "closecall" ? prefs.closeCallRounds : prefs.questionCount,
-        timePerQuestion: prefs.timePerQuestion,
+        timePerQuestion: perQuestion,
         hostName: user?.displayName || "Instructor",
         mode: prefs.mode,
         teamCount: prefs.teamCount,
@@ -892,7 +900,7 @@ export default function App() {
     try {
       const room = await api.removePlayer(roomId, playerId);
       setRoomData(room);
-      setPlayers(room.players.map((p) => ({ uid: p.id, name: p.name, score: p.score })) as PlayerData[]);
+      setPlayers(room.players.map((p) => ({ uid: p.id, name: p.name, score: p.score, answered: p.answered })) as PlayerData[]);
     } catch (error) {
       console.error("Couldn't remove player:", error);
     }
@@ -917,6 +925,19 @@ export default function App() {
     setSessionTimeLeft(null);
     setGameState("lobby");
   };
+
+  // "See the report" at the end of a session: the Reports tab, already on
+  // that session. Cleared once the instructor moves to another tab.
+  const [reportSession, setReportSession] = useState<string | null>(null);
+  const openReportFor = (code: string) => {
+    setReportSession(code);
+    setAdminTab("reports");
+    leaveHosting();
+    setSessionsRefresh((n) => n + 1);
+  };
+  useEffect(() => {
+    if (adminTab !== "reports") setReportSession(null);
+  }, [adminTab]);
 
   // "Join my class" from the header or the slideshow: bring the join form
   // into view and put the cursor in the name field.
@@ -1531,7 +1552,7 @@ export default function App() {
               // (position: sticky), which needs the page itself to be the
               // scroller. overflow-x-clip still hides sideways overflow. The
               // instructor console needs the same for its Start button.
-              gameState === "campaign" || gameState === "lobby" ? "overflow-x-clip" : "overflow-y-auto",
+              gameState === "campaign" || gameState === "lobby" || gameState === "hosting" ? "overflow-x-clip" : "overflow-y-auto",
             )
           : "bg-[#050505] text-slate-100 selection:bg-blue-500/30 overflow-hidden",
       )}
@@ -1976,7 +1997,7 @@ export default function App() {
                     availability={difficultyAvailability(bankQuestions, null)}
                     isHosting={isHosting}
                     error={hostError}
-                    onStart={createRoom}
+                    onStart={() => void createRoom()}
                     check={{ checking, summary: checkSummary, checkedAt }}
                     onRunCheck={() => void runCheck()}
                     onViewCheck={() => setAdminTab("settings")}
@@ -1999,6 +2020,7 @@ export default function App() {
                     questions={bankQuestions}
                     sessions={allRooms.map((r) => ({ ...r, code: r.code ?? r.id }))}
                     onRefreshSessions={() => setSessionsRefresh((n) => n + 1)}
+                    initialSession={reportSession}
                   />
                 )}
 
@@ -2141,6 +2163,18 @@ export default function App() {
                 const ended =
                   roomData?.status === "finished" || sessionTimeLeft === 0;
                 const live = started && !ended;
+                const isQuizSession = !hostPacedMode;
+                const sessionQuestions = roomData?.questionCount ?? numberOfQuestions;
+                const quizTotal = roomData?.quizTotal ?? sessionQuestions;
+                const progress = classProgress(players, isQuizSession && (live || ended) ? quizTotal : 0);
+                const advice = timeAdvice(sessionQuestions, activeTimePerQuestion, sessionDurationMinutes);
+                const setupLine = setupSummary({
+                  mode: roomData?.mode ?? prefs.mode,
+                  difficulty: roomData?.difficulty ?? prefs.difficulty,
+                  questionCount: sessionQuestions,
+                  timePerQuestion: activeTimePerQuestion,
+                  teamCount: roomData?.gameshow?.teams?.length ?? prefs.teamCount,
+                });
 
                 // Game-show sessions get the projector view once started.
                 if (roomData?.mode === "closecall" && roomData.closecall && started && !ended) {
@@ -2205,11 +2239,19 @@ export default function App() {
                               ? "Session live. Students are playing now."
                               : "Students scan the QR code, or enter this code on the home page."}
                         </p>
+                        <p className="text-slate-700 text-sm mt-1 font-semibold" data-testid="hosting-setup">
+                          {setupLine}
+                        </p>
                         {!ended && (
                           <CopyJoinLink
                             code={roomId}
                             className="mt-3 mr-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:text-blue-700 hover:border-blue-200 transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-300"
                           />
+                        )}
+                        {live && roomId && (
+                          <span className="mt-3 inline-flex align-top" data-testid="hosting-late-join">
+                            <JoinCard code={roomId} compact />
+                          </span>
                         )}
                         {!started && !ended && (
                           <button
@@ -2265,11 +2307,15 @@ export default function App() {
                     {/* Pre-start: session settings. A game show has no clock, so
                         the timer settings only apply to a live quiz. */}
                     {!started && !ended && !hostPacedMode && (
+                      <div className="space-y-3">
                       <div className="grid sm:grid-cols-2 gap-4">
-                        <div className="bg-slate-50 border border-slate-200 rounded-2xl p-6 flex flex-col items-center gap-4 shadow-sm">
-                          <p className="text-xs font-bold text-slate-700 uppercase tracking-widest shrink-0">
-                            Session Time Limit
-                          </p>
+                        <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 flex flex-col items-center gap-3 shadow-sm">
+                          <div className="text-center">
+                            <p className="text-xs font-bold text-slate-700 uppercase tracking-widest shrink-0">
+                              Session Time Limit
+                            </p>
+                            <p className="text-xs text-slate-500 mt-1">The whole quiz ends for everyone after this long.</p>
+                          </div>
                           <div className="flex flex-wrap justify-center gap-2">
                             {[1, 3, 5, 10, 15].map((min) => (
                               <button
@@ -2288,10 +2334,13 @@ export default function App() {
                           </div>
                         </div>
 
-                        <div className="bg-slate-50 border border-slate-200 rounded-2xl p-6 flex flex-col items-center gap-4 shadow-sm">
-                          <p className="text-xs font-bold text-slate-700 uppercase tracking-widest shrink-0">
-                            Time per Question
-                          </p>
+                        <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 flex flex-col items-center gap-3 shadow-sm">
+                          <div className="text-center">
+                            <p className="text-xs font-bold text-slate-700 uppercase tracking-widest shrink-0">
+                              Time per Question
+                            </p>
+                            <p className="text-xs text-slate-500 mt-1">How long each student has to answer one question.</p>
+                          </div>
                           <div className="flex flex-wrap justify-center gap-2">
                             {[10, 20, 30, 45, 60, 0].map((time) => {
                               const active = activeTimePerQuestion === time;
@@ -2319,6 +2368,19 @@ export default function App() {
                           )}
                         </div>
                       </div>
+                      <p
+                        data-testid="hosting-time-advice"
+                        className={cn(
+                          "text-sm font-medium text-center px-3 py-2 rounded-xl border",
+                          advice.enough
+                            ? "text-slate-600 bg-white border-slate-200"
+                            : "text-amber-900 bg-amber-50 border-amber-300",
+                        )}
+                      >
+                        {advice.enough ? "" : "Check the time: "}
+                        {advice.text}
+                      </p>
+                      </div>
                     )}
 
                     {/* End of a live quiz: the top three on the winners' podium */}
@@ -2343,27 +2405,63 @@ export default function App() {
                         </span>
                       </div>
 
+                      {/* How far the class has got, and a nudge once all are done. */}
+                      {live && isQuizSession && players.length > 0 && (
+                        <div className="px-2 space-y-2" data-testid="hosting-progress">
+                          <div className="flex items-center justify-between gap-3 text-sm font-semibold text-slate-700">
+                            <span>
+                              {progress.finished} of {progress.players} finished
+                            </span>
+                            <span className="text-slate-500 font-medium">{progress.percent}% of answers in</span>
+                          </div>
+                          <div
+                            className="h-2 rounded-full bg-slate-200 overflow-hidden"
+                            role="progressbar"
+                            aria-label="Class progress"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={progress.percent}
+                          >
+                            <div className="h-full bg-emerald-500 transition-all" style={{ width: `${progress.percent}%` }} />
+                          </div>
+                          {progress.allFinished && (
+                            <div
+                              role="status"
+                              data-testid="hosting-all-finished"
+                              className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 rounded-2xl bg-emerald-50 border border-emerald-200"
+                            >
+                              <p className="flex-1 text-sm font-semibold text-emerald-900 flex items-center gap-2">
+                                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" aria-hidden="true" />
+                                Everyone has finished. End the session to show the final results.
+                              </p>
+                              <button
+                                onClick={endRoomGame}
+                                className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300"
+                              >
+                                End and show results
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {!started && !ended ? (
-                        <div className="grid sm:grid-cols-2 gap-4 overflow-y-auto pr-2 custom-scrollbar max-h-[40vh]">
+                        <div className="flex flex-wrap gap-2" data-testid="hosting-roster">
                           {players.map((p) => (
                             <motion.div
                               layout
                               key={p.uid}
-                              initial={{ opacity: 0, x: -10 }}
-                              animate={{ opacity: 1, x: 0 }}
-                              className="flex items-center gap-4 p-4 bg-white border border-slate-200 rounded-2xl shadow-sm"
+                              initial={{ opacity: 0, scale: 0.9 }}
+                              animate={{ opacity: 1, scale: 1 }}
+                              className="inline-flex items-center gap-2 max-w-full pl-1.5 pr-1 py-1 bg-white border border-slate-200 rounded-full shadow-sm"
                             >
-                              <div className="w-12 h-12 bg-blue-100 rounded-xl flex items-center justify-center font-bold text-xl text-blue-600">
+                              <span
+                                aria-hidden="true"
+                                className="w-7 h-7 shrink-0 bg-blue-100 rounded-full flex items-center justify-center font-bold text-sm text-blue-700"
+                              >
                                 {p.name.charAt(0).toUpperCase()}
-                              </div>
-                              <div className="flex-1 truncate">
-                                <p className="font-bold text-slate-900 truncate text-lg">
-                                  {p.name}
-                                </p>
-                                <p className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-                                  Connected
-                                </p>
-                              </div>
+                              </span>
+                              <span className="font-semibold text-slate-900 truncate text-sm">{p.name}</span>
                               {/* Remove: two taps, so a stray click can't do it. */}
                               <button
                                 onClick={() => (confirmRemoveId === p.uid ? void handleRemovePlayer(p.uid) : setConfirmRemoveId(p.uid))}
@@ -2371,10 +2469,10 @@ export default function App() {
                                 aria-label={confirmRemoveId === p.uid ? `Confirm removing ${p.name}` : `Remove ${p.name}`}
                                 title={confirmRemoveId === p.uid ? "Click again to remove" : "Remove this player"}
                                 className={cn(
-                                  "shrink-0 h-9 rounded-lg border text-xs font-bold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/60",
+                                  "shrink-0 h-8 rounded-full border text-xs font-bold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/60",
                                   confirmRemoveId === p.uid
                                     ? "px-3 bg-rose-600 border-rose-600 text-white"
-                                    : "w-9 bg-white border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-300",
+                                    : "w-8 bg-white border-transparent text-slate-400 hover:text-rose-600 hover:border-rose-300",
                                 )}
                               >
                                 {confirmRemoveId === p.uid ? "Remove?" : <X className="w-4 h-4 mx-auto" aria-hidden="true" />}
@@ -2382,7 +2480,7 @@ export default function App() {
                             </motion.div>
                           ))}
                           {players.length === 0 && (
-                            <div className="col-span-1 sm:col-span-2 p-10 text-center text-slate-500 border border-dashed border-slate-300 rounded-3xl bg-slate-50 mt-2">
+                            <div className="w-full p-8 text-center text-slate-500 border border-dashed border-slate-300 rounded-3xl bg-slate-50">
                               <p className="font-medium text-slate-600">
                                 Awaiting student connections...
                               </p>
@@ -2417,6 +2515,20 @@ export default function App() {
                               <p className="flex-1 font-bold text-slate-900 truncate text-lg">
                                 {p.name}
                               </p>
+                              {isQuizSession && quizTotal > 0 && (
+                                <span
+                                  data-testid="hosting-player-progress"
+                                  className={cn(
+                                    "shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold border",
+                                    (p.answered ?? 0) >= quizTotal
+                                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                                      : "bg-slate-50 border-slate-200 text-slate-600",
+                                  )}
+                                >
+                                  {(p.answered ?? 0) >= quizTotal && <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />}
+                                  {progressLabel(p.answered, quizTotal)}
+                                </span>
+                              )}
                               <p className="font-mono font-bold text-xl text-slate-900">
                                 {p.score.toLocaleString()}
                               </p>
@@ -2449,15 +2561,17 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Controls */}
-                    <div className="space-y-3 pt-2">
+                    {/* Controls. Before the start the button follows the screen,
+                        so a long roster never pushes it out of reach. */}
+                    <div className={cn("space-y-3 pt-2", !started && !ended && "sticky bottom-3 z-30")} data-testid="hosting-controls">
                       {!started && !ended && (
                         <motion.button
                           whileHover={{ scale: 1.01 }}
                           whileTap={{ scale: 0.99 }}
                           onClick={startRoomGame}
                           disabled={players.length === 0}
-                          className="w-full py-5 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 transition-all shadow-md active:scale-95 flex items-center justify-center gap-3 text-lg disabled:opacity-50 disabled:cursor-not-allowed"
+                          data-testid="hosting-begin"
+                          className="w-full py-5 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 transition-all shadow-xl shadow-slate-900/15 ring-4 ring-slate-50 active:scale-95 flex items-center justify-center gap-3 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed text-lg"
                         >
                           <Play className="w-5 h-5 fill-current" />
                           {players.length === 0
@@ -2465,36 +2579,83 @@ export default function App() {
                             : `Begin Session (${players.length} ready)`}
                         </motion.button>
                       )}
+                    </div>
 
+                    <div className="space-y-3">
                       {live && (
-                        <motion.button
-                          whileHover={{ scale: 1.01 }}
-                          whileTap={{ scale: 0.99 }}
-                          onClick={endRoomGame}
-                          className="w-full py-4 bg-rose-50 text-rose-600 border border-rose-200 font-bold rounded-2xl hover:bg-rose-100 transition-all flex items-center justify-center gap-2"
+                        <ConfirmButton
+                          testId="hosting-end"
+                          question={
+                            isQuizSession && players.length > 0 && !progress.allFinished
+                              ? `End the quiz now? ${progress.players - progress.finished} of ${progress.players} students are still answering.`
+                              : "End the session for everyone now?"
+                          }
+                          confirmLabel="End session"
+                          onConfirm={() => void endRoomGame()}
+                          className="w-full py-4 bg-rose-50 text-rose-700 border border-rose-200 font-bold rounded-2xl hover:bg-rose-100 transition-all flex items-center justify-center gap-2 focus:outline-none focus-visible:ring-4 focus-visible:ring-rose-300"
                         >
                           End Session Now
-                        </motion.button>
+                        </ConfirmButton>
                       )}
 
                       {ended && (
-                        <motion.button
-                          whileHover={{ scale: 1.01 }}
-                          whileTap={{ scale: 0.99 }}
-                          onClick={leaveHosting}
-                          className="w-full py-5 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 transition-all shadow-md active:scale-95 flex items-center justify-center gap-2 text-lg"
-                        >
-                          Back to console <ChevronRight className="w-5 h-5" />
-                        </motion.button>
+                        <>
+                          <div className="grid sm:grid-cols-2 gap-3">
+                            <button
+                              onClick={() => openReportFor(roomId)}
+                              data-testid="hosting-report"
+                              className="w-full py-4 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 transition-all shadow-md flex items-center justify-center gap-2 text-lg focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-300"
+                            >
+                              <BarChart3 className="w-5 h-5" aria-hidden="true" /> See the report
+                            </button>
+                            <button
+                              onClick={() => void createRoom({ timePerQuestion: activeTimePerQuestion })}
+                              disabled={isHosting}
+                              data-testid="hosting-again"
+                              className="w-full py-4 bg-white text-slate-800 border border-slate-300 font-bold rounded-2xl hover:bg-slate-50 transition-all flex items-center justify-center gap-2 text-lg disabled:opacity-60 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-300"
+                            >
+                              <RotateCcw className="w-5 h-5" aria-hidden="true" /> {isHosting ? "Starting…" : "Run it again"}
+                            </button>
+                          </div>
+                          <p className="text-xs text-slate-500 text-center">
+                            "Run it again" opens a new session with the same setup and a new code: {setupLine}.
+                          </p>
+                          {hostError && (
+                            <p role="alert" className="text-sm font-semibold text-rose-700 text-center">{hostError}</p>
+                          )}
+                          <button
+                            onClick={leaveHosting}
+                            className="w-full py-3 text-slate-600 hover:text-slate-900 font-semibold text-sm transition-colors flex items-center justify-center gap-1"
+                          >
+                            Back to console <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </>
                       )}
 
-                      {!ended && (
+                      {live && (
                         <button
-                          onClick={live ? leaveHosting : cancelHosting}
+                          onClick={leaveHosting}
                           className="w-full py-3 text-slate-500 hover:text-slate-800 font-semibold text-sm transition-colors"
                         >
-                          {live ? "Leave monitor (session keeps running)" : "Cancel session"}
+                          Leave monitor (session keeps running)
                         </button>
+                      )}
+
+                      {!started && !ended && (
+                        <ConfirmButton
+                          testId="hosting-cancel"
+                          question={
+                            players.length > 0
+                              ? `Cancel this session? ${players.length} waiting student${players.length === 1 ? "" : "s"} will be sent home and the code will stop working.`
+                              : "Cancel this session? The code will stop working."
+                          }
+                          confirmLabel="Cancel session"
+                          cancelLabel="Keep it"
+                          onConfirm={() => void cancelHosting()}
+                          className="w-full py-3 text-slate-500 hover:text-slate-800 font-semibold text-sm transition-colors"
+                        >
+                          Cancel session
+                        </ConfirmButton>
                       )}
                     </div>
                   </>

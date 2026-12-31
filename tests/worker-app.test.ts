@@ -383,6 +383,35 @@ describe("Worker: live quiz", () => {
     return { env, code, auth, token };
   }
 
+  it("tells the host how far each student has got, as a count only", async () => {
+    const { env, code, auth, token } = await startedQuiz();
+    const late: any = await (await call(env, `/api/session/${code}/join`, { body: { name: "Late Lee" } })).json();
+    expect(late.playerId).toBeTruthy(); // joining after the start is allowed
+
+    const before: any = await (await call(env, `/api/session/${code}`)).json();
+    expect(before.quizTotal).toBe(3);
+    expect(before.players.map((p: any) => p.answered)).toEqual([0, 0]);
+
+    for (let i = 0; i < 2; i++) {
+      await call(env, `/api/session/${code}/quiz/next`, { body: auth });
+      await call(env, `/api/session/${code}/quiz/answer`, { body: { ...auth, answer: "wrong on purpose" } });
+    }
+    const mid: any = await (await call(env, `/api/session/${code}`)).json();
+    const alice = mid.players.find((p: any) => p.id === auth.playerId);
+    expect(alice.answered).toBe(2);
+    expect(mid.players.find((p: any) => p.id === late.playerId).answered).toBe(0);
+    // Progress is a number: no answers, history or tokens ride along.
+    expect(Object.keys(alice).sort()).toEqual(["answered", "id", "name", "score"]);
+    expect(JSON.stringify(mid)).not.toMatch(/correctAnswer|history|playerToken|"token"/);
+
+    // Other formats don't carry it.
+    const show: any = await (await call(env, "/api/session", { body: { mode: "gameshow" }, token })).json();
+    await call(env, `/api/session/${show.code}/join`, { body: { name: "Sam" } });
+    const showState: any = await (await call(env, `/api/session/${show.code}`)).json();
+    expect(showState.quizTotal).toBeUndefined();
+    expect("answered" in showState.players[0]).toBe(false);
+  });
+
   it("serves, grades and scores a quiz without ever sending the key first", async () => {
     const { env, code, auth } = await startedQuiz();
 

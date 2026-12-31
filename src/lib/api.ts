@@ -14,6 +14,8 @@ export interface RoomPlayer {
   id: string;
   name: string;
   score: number;
+  /** Live quiz: how many questions this player has answered. */
+  answered?: number;
 }
 /** A question as sent to clients — deliberately without the answer key. */
 export interface PublicQuestion {
@@ -74,6 +76,8 @@ export interface RoomState {
   endTime: number;
   hostName: string;
   players: RoomPlayer[];
+  /** Live quiz: how many questions each player gets, once started. */
+  quizTotal?: number;
   gameshow?: GameShowView;
   /** Close Call: the round in play, without its answer until revealed. */
   closecall?: CloseCallView;

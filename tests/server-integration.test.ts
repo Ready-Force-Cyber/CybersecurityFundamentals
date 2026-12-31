@@ -372,7 +372,7 @@ describe("session lifecycle", () => {
     expect(graded.score).toBeGreaterThanOrEqual(100);
 
     const afterScore: any = await (await fetch(`${BASE}/api/session/${code}`)).json();
-    expect(afterScore.players).toEqual([{ id: playerId, name: "Alice", score: graded.score }]);
+    expect(afterScore.players).toEqual([{ id: playerId, name: "Alice", score: graded.score, answered: 1 }]);
 
     // A client can no longer report its own score.
     const forged = await fetch(`${BASE}/api/session/${code}/score`, {
@@ -518,6 +518,9 @@ describe("session lifecycle", () => {
     const p: any = await (await post(`/api/session/${quiz.code}/join`, { name: "Lee" })).json();
     await post(`/api/session/${quiz.code}/start`, { durationMinutes: 5 }, true);
     const served: any = await (await post(`/api/session/${quiz.code}/quiz/next`, { playerId: p.playerId, playerToken: p.playerToken })).json();
+    const hostView: any = await (await fetch(`${BASE}/api/session/${quiz.code}`)).json();
+    expect(hostView.quizTotal).toBe(3);
+    expect(hostView.players[0].answered).toBe(0);
     const lookup = await post("/api/questions/check", { questionId: served.question.id, answer: "x" });
     expect(lookup.status).toBe(423);
     // A hint would narrow the answer for the class, so it is locked too.

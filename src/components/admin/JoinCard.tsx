@@ -52,7 +52,7 @@ export function CopyJoinLink({ code, className }: { code: string; className?: st
  * What a host shows while students join: a QR code that opens the join page
  * with the code already filled in, and a larger view for the projector.
  */
-export function JoinCard({ code }: { code: string }) {
+export function JoinCard({ code, compact = false }: { code: string; compact?: boolean }) {
   const [large, setLarge] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const openRef = useRef<HTMLButtonElement>(null);
@@ -74,17 +74,21 @@ export function JoinCard({ code }: { code: string }) {
   }, [large]);
 
   return (
-    <div className="shrink-0 flex flex-col items-center gap-2" data-testid="join-card">
-      <div className="p-2 bg-white border border-slate-200 rounded-2xl shadow-sm">
-        <JoinQr link={link} size={148} label={qrLabel} />
-      </div>
-      <p className="text-xs font-bold text-slate-700 uppercase tracking-widest">Scan to join</p>
+    <div className={compact ? "contents" : "shrink-0 flex flex-col items-center gap-2"} data-testid="join-card">
+      {!compact && (
+        <>
+          <div className="p-2 bg-white border border-slate-200 rounded-2xl shadow-sm">
+            <JoinQr link={link} size={148} label={qrLabel} />
+          </div>
+          <p className="text-xs font-bold text-slate-700 uppercase tracking-widest">Scan to join</p>
+        </>
+      )}
       <button
         ref={openRef}
         onClick={() => setLarge(true)}
         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:text-blue-700 hover:border-blue-200 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-300"
       >
-        <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" /> Show large
+        <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" /> {compact ? "Show join code" : "Show large"}
       </button>
 
       {large && (

@@ -29,6 +29,8 @@ interface ReportsPanelProps {
   sessions: ReportSession[];
   /** Fetch that list again now, so the picker matches fresh numbers. */
   onRefreshSessions?: () => void;
+  /** Open on this session instead of all of them. */
+  initialSession?: string | null;
 }
 
 const CARD = "p-6 bg-white border border-slate-200 rounded-3xl shadow-sm";
@@ -39,9 +41,9 @@ const conceptName = (id: string) =>
   CONCEPTS.find((c) => c.id === id)?.name ?? String(id).replace(/_/g, " ");
 
 /** Class results for the instructor: one session or all of them. */
-export function ReportsPanel({ questions, sessions, onRefreshSessions }: ReportsPanelProps) {
+export function ReportsPanel({ questions, sessions, onRefreshSessions, initialSession }: ReportsPanelProps) {
   // "all", or one session's code.
-  const [selected, setSelected] = useState("all");
+  const [selected, setSelected] = useState(initialSession || "all");
   // The numbers on screen, and which selection they belong to.
   const [report, setReport] = useState<{ key: string; data: ReportMetrics } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -190,6 +192,10 @@ export function ReportsPanel({ questions, sessions, onRefreshSessions }: Reports
             <option value="all">
               All sessions{sessions.length ? ` (${sessions.length})` : ""}
             </option>
+            {/* A session that has just ended may not be in the list yet. */}
+            {selected !== "all" && !sessions.some((s) => s.code === selected) && (
+              <option value={selected}>Session {selected}</option>
+            )}
             {sessions.map((s) => (
               <option key={s.code} value={s.code}>
                 {sessionLabel(s)}
