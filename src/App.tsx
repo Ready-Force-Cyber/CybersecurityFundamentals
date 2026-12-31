@@ -70,7 +70,10 @@ import { lobbyMusic } from "./lib/lobby-music";
 import { HostPanel } from "./components/admin/HostPanel";
 import { SessionsPanel } from "./components/admin/SessionsPanel";
 import { ReportsPanel } from "./components/admin/ReportsPanel";
-import { SettingsPanel } from "./components/admin/SettingsPanel";
+import { SettingsPanel, runSystemCheck } from "./components/admin/SettingsPanel";
+import { JoinCard, CopyJoinLink } from "./components/admin/JoinCard";
+import { summarizeCheck, type CheckResult } from "./lib/system-check";
+import { readJoinCode } from "./lib/join-link";
 import { ConsoleTabs, type ConsoleTab } from "./components/admin/ConsoleTabs";
 import { DEFAULT_PREFS, loadPrefs, savePrefs, type InstructorPrefs } from "./lib/instructor-prefs";
 import { AboutReadyForce } from "./components/AboutReadyForce";
@@ -378,6 +381,63 @@ export default function App() {
   const currentQuestion: Question | undefined = baseQuestion
     ? { ...baseQuestion, ...(revealed[baseQuestion.id] ?? {}) }
     : undefined;
+
+  // The system check belongs to the whole console: it runs once when the
+  // console opens, the Host tab shows the result, Settings shows the detail.
+  const [checkResults, setCheckResults] = useState<CheckResult[] | null>(null);
+  const [checkedAt, setCheckedAt] = useState<Date | null>(null);
+  const [checking, setChecking] = useState(false);
+  const checkRunning = useRef(false);
+  const runCheck = useCallback(async () => {
+    if (checkRunning.current) return;
+    checkRunning.current = true;
+    setChecking(true);
+    try {
+      setCheckResults(await runSystemCheck());
+      setCheckedAt(new Date());
+    } catch {
+      // runSystemCheck reports its own failures; nothing more to show.
+    } finally {
+      checkRunning.current = false;
+      setChecking(false);
+    }
+  }, []);
+  const autoChecked = useRef(false);
+  useEffect(() => {
+    if (!isAdmin) {
+      // Signed out: the next instructor starts with a fresh check.
+      autoChecked.current = false;
+      setCheckResults(null);
+      setCheckedAt(null);
+      return;
+    }
+    if (gameState === "lobby" && !autoChecked.current) {
+      autoChecked.current = true;
+      void runCheck();
+    }
+  }, [isAdmin, gameState, runCheck]);
+  const checkSummary = useMemo(() => (checkResults ? summarizeCheck(checkResults) : null), [checkResults]);
+
+  // A join link or QR code carries the session code. Fill it in, take it out
+  // of the address bar, and put the cursor in the name field.
+  useEffect(() => {
+    const apply = () => {
+      const code = readJoinCode(window.location);
+      if (!code) return;
+      window.history.replaceState(null, "", window.location.pathname);
+      if (getInstructorToken()) return;
+      setGuestRoomId(code);
+      setJoinError("");
+      requestAnimationFrame(() => {
+        const field = document.getElementById("student-name");
+        field?.scrollIntoView({ block: "center" });
+        field?.focus({ preventScroll: true });
+      });
+    };
+    apply();
+    window.addEventListener("hashchange", apply);
+    return () => window.removeEventListener("hashchange", apply);
+  }, []);
 
   // Restore an instructor session (if the token is still in sessionStorage).
   useEffect(() => {
@@ -1469,8 +1529,9 @@ export default function App() {
               "bg-slate-50 text-slate-900",
               // The skills map keeps its map in view while the guide scrolls
               // (position: sticky), which needs the page itself to be the
-              // scroller. overflow-x-clip still hides sideways overflow.
-              gameState === "campaign" ? "overflow-x-clip" : "overflow-y-auto",
+              // scroller. overflow-x-clip still hides sideways overflow. The
+              // instructor console needs the same for its Start button.
+              gameState === "campaign" || gameState === "lobby" ? "overflow-x-clip" : "overflow-y-auto",
             )
           : "bg-[#050505] text-slate-100 selection:bg-blue-500/30 overflow-hidden",
       )}
@@ -1856,27 +1917,22 @@ export default function App() {
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -20 }}
-              className="flex-1 flex flex-col w-full py-6 md:py-10 space-y-6"
+              className="flex-1 flex flex-col w-full py-4 md:py-6 space-y-4"
             >
-              {/* Console header — part of the page, so it scrolls away with
-                  the content instead of floating over it. */}
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-100 text-blue-700 font-semibold text-[11px] tracking-widest uppercase">
-                    <Shield className="w-3.5 h-3.5" aria-hidden="true" /> Project AIDE · Instructor
-                  </div>
-                  <h2 className="text-3xl md:text-4xl font-extrabold tracking-tight text-slate-900">
-                    Instructor Console
-                  </h2>
-                  <p className="text-slate-600">
-                    Host a class session, manage the questions, and check how the app is running.
-                  </p>
+              {/* Console header: one row, so the tabs and the work below it
+                  start near the top of the screen. It scrolls away with the
+                  content instead of floating over it. */}
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2" data-testid="console-header">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                  <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900">Instructor Console</h2>
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-700 font-semibold text-[10px] tracking-widest uppercase">
+                    <Shield className="w-3 h-3" aria-hidden="true" /> Learn · Practice · Prove
+                  </span>
                 </div>
-                <div className="flex items-center gap-3 self-end sm:self-start">
-                  <div className="text-right">
-                    <p className="text-[10px] font-semibold text-slate-500 uppercase tracking-widest">Signed in</p>
-                    <p className="text-xs font-bold text-slate-900">{user?.displayName || "Instructor"}</p>
-                  </div>
+                <div className="flex items-center gap-3">
+                  <p className="hidden sm:block text-xs text-slate-500">
+                    Signed in as <span className="font-bold text-slate-900">{user?.displayName || "Instructor"}</span>
+                  </p>
                   <button
                     onClick={handleSignOut}
                     className="inline-flex items-center gap-2 px-3 py-2 bg-white hover:bg-rose-50 rounded-xl text-slate-600 hover:text-rose-600 transition-colors border border-slate-200 shadow-sm text-sm font-bold"
@@ -1921,6 +1977,9 @@ export default function App() {
                     isHosting={isHosting}
                     error={hostError}
                     onStart={createRoom}
+                    check={{ checking, summary: checkSummary, checkedAt }}
+                    onRunCheck={() => void runCheck()}
+                    onViewCheck={() => setAdminTab("settings")}
                   />
                 )}
 
@@ -1952,6 +2011,10 @@ export default function App() {
                     onResetSetup={() => updatePrefs({ ...DEFAULT_PREFS, sound: prefs.sound, lobbyMusic: prefs.lobbyMusic })}
                     questions={bankQuestions}
                     onQuestionsChange={setBankQuestions}
+                    checking={checking}
+                    results={checkResults}
+                    checkedAt={checkedAt}
+                    onRunCheck={() => void runCheck()}
                   />
                 )}
               </div>
@@ -2140,8 +2203,14 @@ export default function App() {
                             ? "Session ended — final results below."
                             : live
                               ? "Session live. Students are playing now."
-                              : "Share this code so students can join from the home page."}
+                              : "Students scan the QR code, or enter this code on the home page."}
                         </p>
+                        {!ended && (
+                          <CopyJoinLink
+                            code={roomId}
+                            className="mt-3 mr-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:text-blue-700 hover:border-blue-200 transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-300"
+                          />
+                        )}
                         {!started && !ended && (
                           <button
                             onClick={() => updatePrefs({ lobbyMusic: !prefs.lobbyMusic })}
@@ -2170,6 +2239,9 @@ export default function App() {
                           </button>
                         )}
                       </div>
+
+                      {/* While students join: scan instead of typing. */}
+                      {!started && !ended && roomId && <JoinCard code={roomId} />}
 
                       {live && sessionTimeLeft !== null && (
                         <div className="flex flex-col items-center bg-slate-900 text-white rounded-2xl px-6 py-4 shrink-0">

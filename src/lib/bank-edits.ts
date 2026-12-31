@@ -126,8 +126,24 @@ export function validateQuestion(raw: unknown): BankResult<Question> {
       difficulty: r.difficulty as Question["difficulty"],
       ...(imageUrl ? { imageUrl } : {}),
       ...(standards ? { standards } : {}),
+      // Only ever stored as true: "not reviewed" is the absence of the mark.
+      ...(r.reviewed === true ? { reviewed: true } : {}),
     },
   };
+}
+
+/** True when two questions put the same thing in front of a student. */
+function sameContent(a: Question, b: Question): boolean {
+  const options = (q: Question) => JSON.stringify(q.options ?? []);
+  return (
+    a.question === b.question &&
+    options(a) === options(b) &&
+    a.correctAnswer === b.correctAnswer &&
+    a.explanation === b.explanation &&
+    a.concept === b.concept &&
+    a.difficulty === b.difficulty &&
+    (a.imageUrl ?? "") === (b.imageUrl ?? "")
+  );
 }
 
 /** A short id no question in the bank already uses. */
@@ -165,6 +181,13 @@ export function updateQuestion(
   const checked = validateQuestion(raw);
   if (!checked.ok) return checked;
   const question = { ...checked.value, id };
+  // A reviewed mark vouches for the question as it was. If the wording, the
+  // options, the answer, the level or the concept changed, it needs another
+  // look, so the mark comes off, whatever the request said.
+  if (question.reviewed) {
+    const before = validateQuestion(bank[index]);
+    if (!before.ok || !sameContent(before.value, question)) delete question.reviewed;
+  }
   const next = [...bank];
   next[index] = question;
   return { ok: true, value: { bank: next, question } };

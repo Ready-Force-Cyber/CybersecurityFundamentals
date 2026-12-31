@@ -689,3 +689,34 @@ describe("Worker: the Gemini call", () => {
     expect(seen[0].key).toBe("test-key-123");
   });
 });
+
+describe("Worker: the reviewed mark", () => {
+  it("is saved for instructors, hidden from students, and cleared by an edit", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    const full = ((await (await call(env, "/api/questions", { token })).json()) as any).questions as any[];
+    const target = full[0];
+
+    // Only an instructor can set it.
+    const anon = await call(env, `/api/questions/${target.id}`, { method: "PUT", body: { question: { ...target, reviewed: true } } });
+    expect(anon.status).toBe(401);
+
+    const marked = await call(env, `/api/questions/${target.id}`, { method: "PUT", body: { question: { ...target, reviewed: true } }, token });
+    expect(marked.status).toBe(200);
+    expect(((await marked.json()) as any).question.reviewed).toBe(true);
+
+    const instructorCopy = ((await (await call(env, "/api/questions", { token })).json()) as any).questions as any[];
+    expect(instructorCopy.filter((q) => q.reviewed).map((q) => q.id)).toEqual([target.id]);
+    const studentCopy = await (await call(env, "/api/questions")).text();
+    expect(studentCopy).not.toContain("reviewed");
+    expect(studentCopy).not.toContain("correctAnswer");
+
+    const edited = await call(env, `/api/questions/${target.id}`, {
+      method: "PUT",
+      body: { question: { ...target, reviewed: true, question: `${target.question} (reworded)` } },
+      token,
+    });
+    expect(edited.status).toBe(200);
+    expect("reviewed" in ((await edited.json()) as any).question).toBe(false);
+  });
+});

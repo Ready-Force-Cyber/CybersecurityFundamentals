@@ -57,7 +57,8 @@ export function shuffled<T>(items: readonly T[], rng: () => number = Math.random
  * polling); omit it for a fresh order per call.
  */
 export function toPublicQuestion(q: Question, seed?: string): PublicQuestion {
-  const { correctAnswer: _answer, explanation: _explanation, ...rest } = q;
+  // `reviewed` is the instructors' own note; students have no use for it.
+  const { correctAnswer: _answer, explanation: _explanation, reviewed: _reviewed, ...rest } = q;
   const rng = seed === undefined ? Math.random : seededRng(seed);
   return {
     ...rest,

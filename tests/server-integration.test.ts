@@ -183,6 +183,33 @@ describe("question bank editing", () => {
     expect(after.questions).toHaveLength(startCount);
     expect(after.questions.some((q: any) => q.id === question.id)).toBe(false);
   });
+
+  it("keeps a reviewed mark for instructors, hides it from students, and clears it on an edit", async () => {
+    const { token } = (await (await login("10.0.0.32")).json()) as { token: string };
+    const send = (path: string, method: string, body?: unknown, auth = true) =>
+      fetch(`${BASE}${path}`, {
+        method,
+        headers: auth ? authHeaders(token) : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    const { question } = (await (await send("/api/questions", "POST", { question: newQuestion })).json()) as any;
+    try {
+      const marked = await send(`/api/questions/${question.id}`, "PUT", { question: { ...question, reviewed: true } });
+      expect(((await marked.json()) as any).question.reviewed).toBe(true);
+
+      const instructorCopy: any = await (await send("/api/questions", "GET")).json();
+      expect(instructorCopy.questions.find((q: any) => q.id === question.id).reviewed).toBe(true);
+      const studentCopy = await (await send("/api/questions", "GET", undefined, false)).text();
+      expect(studentCopy).not.toContain("reviewed");
+
+      const edited = await send(`/api/questions/${question.id}`, "PUT", {
+        question: { ...question, reviewed: true, explanation: "A reworded explanation." },
+      });
+      expect("reviewed" in ((await edited.json()) as any).question).toBe(false);
+    } finally {
+      await send(`/api/questions/${question.id}`, "DELETE");
+    }
+  });
 });
 
 describe("POST /api/auth/login", () => {

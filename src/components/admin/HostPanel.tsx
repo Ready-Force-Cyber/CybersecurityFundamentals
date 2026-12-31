@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { motion } from "motion/react";
-import { AlertTriangle, Gauge, Play, ShieldCheck, Trophy } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Gauge, Loader2, Play, ShieldCheck, Trophy, XCircle } from "lucide-react";
+import type { CheckSummary } from "../../lib/system-check";
 import { cn } from "../../lib/utils";
 import type { SoloDifficulty } from "../../lib/questions";
 import { MAX_TEAMS, MIN_TEAMS } from "../../lib/gameshow";
@@ -39,6 +40,11 @@ interface HostPanelProps {
   isHosting: boolean;
   error: string;
   onStart: () => void;
+  /** The system check, so a problem is seen before a class starts. */
+  check: { checking: boolean; summary: CheckSummary | null; checkedAt: Date | null };
+  onRunCheck: () => void;
+  /** Open the full results (Settings & Tools). */
+  onViewCheck: () => void;
 }
 
 /** A labelled row of choices, styled like the rest of the console. */
@@ -116,6 +122,9 @@ export function HostPanel(props: HostPanelProps) {
     isHosting,
     error,
     onStart,
+    check,
+    onRunCheck,
+    onViewCheck,
   } = props;
 
   const available = availability[difficulty] ?? 0;
@@ -174,6 +183,21 @@ export function HostPanel(props: HostPanelProps) {
           ["Rounds", `${rounds} (${teamCount * rounds} turns)`],
         ] as [string, string][])),
   ];
+
+  const startLabel = isHosting ? "Starting…" : `Start ${formatTitle}`;
+  const startColors = isQuiz
+    ? "bg-white text-slate-900 hover:bg-blue-50"
+    : isCloseCall
+      ? "bg-orange-400 text-black hover:bg-orange-300"
+      : "bg-amber-400 text-black hover:bg-amber-300";
+  // The setup on one line, for the bar that follows the page on small screens.
+  const shortSummary = isCloseCall
+    ? `${closeCallRounds} rounds · closest without going over`
+    : isQuiz
+      ? `${levelLabel} · ${shortBank ? available : questionCount} questions · ${timePerQuestion === 0 ? "untimed" : `${timePerQuestion}s each`}`
+      : `${levelLabel} · ${teamCount} teams · ${rounds} round${rounds === 1 ? "" : "s"}`;
+  const linkButton =
+    "font-bold underline underline-offset-2 decoration-white/40 hover:decoration-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-300 rounded";
 
   return (
     <div className="grid lg:grid-cols-[1fr_300px] gap-6 items-start">
@@ -310,27 +334,115 @@ export function HostPanel(props: HostPanelProps) {
             </div>
           ))}
         </dl>
+        {/* The system check, where it's seen before starting a class. */}
+        <div
+          aria-live="polite"
+          data-testid="host-system-check"
+          className="rounded-2xl bg-white/5 border border-white/10 p-3 text-sm"
+        >
+          {check.checking ? (
+            <p className="flex items-center gap-2 text-slate-300">
+              <Loader2 className="w-4 h-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" /> Checking the system…
+            </p>
+          ) : check.summary ? (
+            <div className="flex items-start gap-2">
+              {check.summary.level === "pass" ? (
+                <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-emerald-400" aria-hidden="true" />
+              ) : check.summary.level === "warn" ? (
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />
+              ) : (
+                <XCircle className="w-4 h-4 mt-0.5 shrink-0 text-rose-400" aria-hidden="true" />
+              )}
+              <div className="min-w-0 space-y-1">
+                <p
+                  className={cn(
+                    "font-semibold",
+                    check.summary.level === "pass"
+                      ? "text-emerald-200"
+                      : check.summary.level === "warn"
+                        ? "text-amber-200"
+                        : "text-rose-200",
+                  )}
+                >
+                  {check.summary.text}
+                </p>
+                {/* What is wrong, in the check's own words (its label alone
+                    reads like "this is fine"). */}
+                {check.summary.first && (
+                  <p className="text-xs text-slate-300 line-clamp-3">
+                    {check.summary.first.detail}
+                    {check.summary.toLookAt > 1 ? ` And ${check.summary.toLookAt - 1} more to look at.` : ""}
+                  </p>
+                )}
+                <p className="text-xs text-slate-400">
+                  {check.checkedAt &&
+                    `Checked at ${check.checkedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · `}
+                  {check.summary.level !== "pass" && (
+                    <>
+                      <button onClick={onViewCheck} className={linkButton}>
+                        See details
+                      </button>
+                      {" · "}
+                    </>
+                  )}
+                  <button onClick={onRunCheck} className={linkButton}>
+                    Check again
+                  </button>
+                </p>
+              </div>
+            </div>
+          ) : (
+            <p className="text-slate-300">
+              System check not run yet.{" "}
+              <button onClick={onRunCheck} className={linkButton}>
+                Run it now
+              </button>
+            </p>
+          )}
+        </div>
+        {/* On small screens the Start button lives in the bar below instead. */}
         <motion.button
           whileHover={{ scale: 1.02 }}
           whileTap={{ scale: 0.98 }}
           onClick={onStart}
           disabled={isHosting || !canStart}
           className={cn(
-            "w-full py-4 rounded-2xl font-bold text-lg flex items-center justify-center gap-2 transition-colors disabled:opacity-50 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
-            isQuiz
-              ? "bg-white text-slate-900 hover:bg-blue-50"
-              : isCloseCall
-                ? "bg-orange-400 text-black hover:bg-orange-300"
-                : "bg-amber-400 text-black hover:bg-amber-300",
+            "hidden lg:flex w-full py-4 rounded-2xl font-bold text-lg items-center justify-center gap-2 transition-colors disabled:opacity-50 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
+            startColors,
           )}
         >
           <Play className="w-5 h-5 fill-current" aria-hidden="true" />
-          {isHosting ? "Starting…" : `Start ${formatTitle}`}
+          {startLabel}
         </motion.button>
         <p className={cn("text-xs", error ? "text-rose-300 font-semibold" : "text-slate-400")} role={error ? "alert" : undefined}>
-          {error || "You'll get a 6-letter code. Students enter it on the home page to join."}
+          {error || "You'll get a 6-letter code, a join link and a QR code for students."}
         </p>
       </aside>
+
+      {/* Small screens: the summary card is at the bottom of a long page, so
+          the Start button follows the screen instead of waiting down there. */}
+      <div
+        data-testid="host-start-bar"
+        className="lg:hidden sticky bottom-3 z-30 flex items-center gap-3 p-3 pl-4 bg-slate-900 text-white rounded-2xl shadow-xl shadow-slate-900/30 border border-white/10"
+      >
+        <div className="flex-1 min-w-0">
+          <p className="text-sm font-bold truncate">{formatTitle}</p>
+          <p className={cn("text-xs truncate", error ? "text-rose-300 font-semibold" : "text-slate-300")} aria-hidden={error ? true : undefined}>
+            {error || shortSummary}
+          </p>
+        </div>
+        <button
+          onClick={onStart}
+          disabled={isHosting || !canStart}
+          className={cn(
+            "shrink-0 px-5 py-3 rounded-xl font-bold text-base flex items-center gap-2 transition-colors disabled:opacity-50 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-400/50",
+            startColors,
+          )}
+        >
+          <Play className="w-4 h-4 fill-current" aria-hidden="true" />
+          {isHosting ? "Starting…" : "Start"}
+        </button>
+      </div>
     </div>
   );
 }
