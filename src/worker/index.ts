@@ -7,10 +7,18 @@ import { Hono } from "hono";
 import { RoomDO } from "./room-do";
 import { GlobalDO } from "./global-do";
 import { passwordMatches } from "./auth";
-import { computeMetrics, anonymizeMetrics } from "../lib/metrics";
+import { computeMetrics, anonymizeMetrics, cleanSuggestions } from "../lib/metrics";
 import { toPublicQuestion, revealAnswer, hintFor } from "../lib/quiz";
 import { LIVE_LOCK_MESSAGE } from "../lib/live-lock";
 import type { Question } from "../constants";
+import { SESSION_CODE_ALPHABET, SESSION_CODE_LENGTH, parseSessionCode } from "../lib/session-code";
+import {
+  FAILED_SIGN_IN_KEY,
+  FAILED_SIGN_IN_LIMIT,
+  FAILED_SIGN_IN_WINDOW_MS,
+  SIGN_IN_PAUSED_MESSAGE,
+  rateKeyForAddress,
+} from "../lib/rate-limit";
 
 export interface Env {
   ASSETS: Fetcher;
@@ -20,11 +28,11 @@ export interface Env {
   GEMINI_API_KEY?: string;
 }
 
-const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no ambiguous chars
 function newCode(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  const bytes = crypto.getRandomValues(new Uint8Array(SESSION_CODE_LENGTH));
   let code = "";
-  for (let i = 0; i < 6; i++) code += ALPHABET[bytes[i] % ALPHABET.length];
+  // 32 characters, so a byte maps onto them evenly.
+  for (const b of bytes) code += SESSION_CODE_ALPHABET[b % SESSION_CODE_ALPHABET.length];
   return code;
 }
 
@@ -86,10 +94,18 @@ async function withLiveLock(env: Env, res: Response): Promise<Response> {
 }
 
 const app = new Hono<{ Bindings: Env }>();
-const api = new Hono<{ Bindings: Env }>();
+const api = new Hono<{ Bindings: Env; Variables: { code: string } }>();
+
+// API replies carry class rosters, scores and (for an instructor) the answer
+// key. None of it should be kept by a browser or anything in between.
+api.use("*", async (c, next) => {
+  await next();
+  c.header("Cache-Control", "no-store");
+});
 
 api.post("/auth/login", async (c) => {
-  const ip = c.req.header("cf-connecting-ip") || "unknown";
+  // 5 attempts a minute from one address (one /64 for IPv6).
+  const ip = rateKeyForAddress(c.req.header("cf-connecting-ip"));
   const rl = await (
     await callDO(globalStub(c.env), "rate", { key: `login:${ip}`, limit: 5, windowMs: 60_000 })
   ).json<{ limited: boolean }>();
@@ -101,8 +117,16 @@ api.post("/auth/login", async (c) => {
       503,
     );
   }
+  // And a cap on wrong passwords from everyone together, which someone with
+  // many addresses can't spread their guesses around.
+  const failures = { key: FAILED_SIGN_IN_KEY, limit: FAILED_SIGN_IN_LIMIT, windowMs: FAILED_SIGN_IN_WINDOW_MS };
+  const paused = await (
+    await callDO(globalStub(c.env), "rate", { ...failures, peek: true })
+  ).json<{ limited: boolean }>();
+  if (paused.limited) return c.json({ error: SIGN_IN_PAUSED_MESSAGE }, 429);
   const { password: pw } = await c.req.json().catch(() => ({}) as any);
   if (typeof pw !== "string" || !(await passwordMatches(pw, secret))) {
+    await callDO(globalStub(c.env), "rate", failures);
     return c.json({ error: "Incorrect password." }, 401);
   }
   const issued = await callDO(globalStub(c.env), "auth:issue", { fingerprint: await passwordFingerprint(secret) });
@@ -119,16 +143,29 @@ api.post("/auth/logout", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Every player in every session on record (for reports). Server-side only. */
-async function allPlayers(env: Env): Promise<any[]> {
+/**
+ * The players on record for reports, each tagged with their session code:
+ * every session, or just one when `only` names it. Null when `only` names a
+ * session that isn't on record (deleted, or expired). Server-side only.
+ */
+async function reportPlayers(env: Env, only?: string): Promise<any[] | null> {
   const { rooms } = await (await callDO(globalStub(env), "rooms:list")).json<{ rooms: { code: string }[] }>();
   const players: any[] = [];
+  let found = !only;
   for (const { code } of rooms) {
+    if (only && code !== only) continue;
     const res = await callDO(roomStub(env, code), "metrics");
-    if (res.ok) players.push(...((await res.json()) as any).players);
-    else if (res.status === 404) await callDO(globalStub(env), "rooms:remove", { code });
+    if (res.ok) {
+      found = true;
+      players.push(...((await res.json()) as any).players.map((p: any) => ({ ...p, session: code })));
+    } else if (res.status === 404) await callDO(globalStub(env), "rooms:remove", { code });
   }
-  return players;
+  return found ? players : null;
+}
+
+/** A session code from a query string or request body, or undefined. */
+function sessionCode(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9]{1,12}$/.test(value) ? value.toUpperCase() : undefined;
 }
 
 /** The full bank, answers included. Never returned to a student as-is. */
@@ -213,6 +250,18 @@ api.delete("/questions/:id", async (c) => {
   return proxy(await callDO(globalStub(c.env), "questions:delete", { id: c.req.param("id") }));
 });
 
+// A session address must carry something that could be a session code. This
+// runs before any room is looked up, so junk addresses never wake a Durable
+// Object, and the routes below always see the code in capitals.
+const requireSessionCode = async (c: any, next: () => Promise<void>) => {
+  const code = parseSessionCode(c.req.param("code"));
+  if (!code) return c.json({ error: "Session not found." }, 404);
+  c.set("code", code);
+  await next();
+};
+api.use("/session/:code", requireSessionCode);
+api.use("/session/:code/*", requireSessionCode);
+
 api.post("/session", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
@@ -224,7 +273,9 @@ api.post("/session", async (c) => {
   // the question bank (which otherwise lives in GlobalDO) at creation time.
   const questions = await fullBank(c.env);
 
-  await callDO(roomStub(c.env, code), "create", { code, ...body, questions });
+  // The generated code and the server's bank go last, so nothing in the
+  // request can replace them.
+  await callDO(roomStub(c.env, code), "create", { ...body, code, questions });
   await callDO(globalStub(c.env), "rooms:add", { code });
   return c.json({ code });
 });
@@ -241,7 +292,14 @@ api.get("/sessions", async (c) => {
     const res = await callDO(roomStub(c.env, code), "state");
     if (res.ok) {
       const r: any = await res.json();
-      sessions.push({ code, status: r.status, difficulty: r.difficulty, playerCount: r.players.length, createdAt });
+      sessions.push({
+        code,
+        status: r.status,
+        mode: r.mode,
+        difficulty: r.difficulty,
+        playerCount: r.players.length,
+        createdAt,
+      });
     } else if (res.status === 404) {
       // Expired and deleted (retention), so forget it here too.
       await callDO(globalStub(c.env), "rooms:remove", { code });
@@ -252,13 +310,13 @@ api.get("/sessions", async (c) => {
 });
 
 api.get("/session/:code", async (c) =>
-  proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "state")),
+  proxy(await callDO(roomStub(c.env, c.get("code")), "state")),
 );
 
 api.post("/session/:code/join", async (c) => {
   // At most 60 joins a minute from one network address: plenty for a class
   // sharing a school connection, but it stops a script flooding a session.
-  const ip = c.req.header("cf-connecting-ip") || "unknown";
+  const ip = rateKeyForAddress(c.req.header("cf-connecting-ip"));
   const rl = await (
     await callDO(globalStub(c.env), "rate", { key: `join:${ip}`, limit: 60, windowMs: 60_000 })
   ).json<{ limited: boolean }>();
@@ -266,7 +324,7 @@ api.post("/session/:code/join", async (c) => {
     return c.json({ error: "Lots of people are joining from this network. Wait a minute and try again." }, 429);
   }
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "join", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "join", body));
 });
 
 // The instructor removes a player from a session.
@@ -275,13 +333,13 @@ api.post("/session/:code/remove", async (c) => {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "remove", { playerId: body.playerId }));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "remove", { playerId: body.playerId }));
 });
 
 // A student leaves before the session starts; the Durable Object checks their token.
 api.post("/session/:code/leave", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "leave", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "leave", body));
 });
 
 api.post("/session/:code/settings", async (c) => {
@@ -289,7 +347,7 @@ api.post("/session/:code/settings", async (c) => {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "settings", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "settings", body));
 });
 
 api.post("/session/:code/start", async (c) => {
@@ -297,14 +355,14 @@ api.post("/session/:code/start", async (c) => {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "start", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "start", body));
 });
 
 api.post("/session/:code/end", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "end", {}));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "end", {}));
 });
 
 // ---- Game show ---------------------------------------------------------
@@ -312,14 +370,14 @@ api.post("/session/:code/spin", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "spin", {}));
+  return withLiveLock(c.env, await callDO(roomStub(c.env, c.get("code")), "spin", {}));
 });
 
 api.post("/session/:code/next-turn", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "next-turn", {}));
+  return withLiveLock(c.env, await callDO(roomStub(c.env, c.get("code")), "next-turn", {}));
 });
 
 // ---- Close Call ----------------------------------------------------------
@@ -327,35 +385,35 @@ api.post("/session/:code/next-turn", async (c) => {
 // host can reveal a round or move on.
 api.post("/session/:code/closecall/guess", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "closecall-guess", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "closecall-guess", body));
 });
 
 api.post("/session/:code/closecall/reveal", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "closecall-reveal", {}));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "closecall-reveal", {}));
 });
 
 api.post("/session/:code/closecall/next", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "closecall-next", {}));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "closecall-next", {}));
 });
 
 // Players answer directly — the Durable Object checks the player token and
 // that it is actually their team's turn.
 api.post("/session/:code/answer", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "answer", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "answer", body));
 });
 
 api.delete("/session/:code", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  const code = c.req.param("code").toUpperCase();
+  const code = c.get("code");
   await callDO(roomStub(c.env, code), "destroy", {});
   await callDO(globalStub(c.env), "rooms:remove", { code });
   return c.json({ ok: true });
@@ -366,24 +424,28 @@ api.delete("/session/:code", async (c) => {
 // serves and times each question, grades the answer and keeps the score.
 api.post("/session/:code/quiz/next", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return withLiveLock(c.env, await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-next", body));
+  return withLiveLock(c.env, await callDO(roomStub(c.env, c.get("code")), "quiz-next", body));
 });
 
 api.post("/session/:code/quiz/review", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-review", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "quiz-review", body));
 });
 
 api.post("/session/:code/quiz/answer", async (c) => {
   const body = await c.req.json().catch(() => ({}) as any);
-  return proxy(await callDO(roomStub(c.env, c.req.param("code").toUpperCase()), "quiz-answer", body));
+  return proxy(await callDO(roomStub(c.env, c.get("code")), "quiz-answer", body));
 });
 
 api.get("/metrics", async (c) => {
   if (!(await isInstructor(c.env, c.req.header("Authorization")))) {
     return c.json({ error: "Instructor sign-in required." }, 401);
   }
-  return c.json(computeMetrics(await allPlayers(c.env)));
+  // ?session=CODE narrows the report to one class.
+  const players = await reportPlayers(c.env, sessionCode(c.req.query("session")));
+  if (!players) return c.json({ error: "Session not found." }, 404);
+  // aiConfigured lets the page say "not set up" instead of asking and failing.
+  return c.json({ ...computeMetrics(players), aiConfigured: Boolean(c.env.GEMINI_API_KEY) });
 });
 
 api.post("/metrics/analyze", async (c) => {
@@ -397,14 +459,21 @@ api.post("/metrics/analyze", async (c) => {
   ).json<{ limited: boolean }>();
   if (rl.limited) return c.json({ error: "Too many requests. Try again later." }, 429);
   // Work the numbers out here (never trusting what the browser sends) and
-  // send only class totals to the AI: no student names or ids.
-  const metrics = anonymizeMetrics(computeMetrics(await allPlayers(c.env)));
+  // send only class totals to the AI: no student names or ids. The only thing
+  // taken from the request is which session to look at.
+  const body = await c.req.json().catch(() => ({}) as any);
+  const players = await reportPlayers(c.env, sessionCode(body?.session));
+  if (!players) return c.json({ error: "Session not found." }, 404);
+  const metrics = anonymizeMetrics(computeMetrics(players));
+  // Nothing answered yet: there is nothing to advise on, so don't ask.
+  if (metrics.totalQuestionsAttempted === 0) return c.json({ suggestions: [] });
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${c.env.GEMINI_API_KEY}`,
+      // The key goes in a header, not the address: addresses end up in logs.
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-goog-api-key": c.env.GEMINI_API_KEY },
         body: JSON.stringify({
           contents: [
             {
@@ -438,7 +507,8 @@ api.post("/metrics/analyze", async (c) => {
     const data: any = await res.json();
     const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) throw new Error("No response from AI");
-    return c.json(JSON.parse(text));
+    // Pass on only the titles and descriptions, not whatever came back.
+    return c.json({ suggestions: cleanSuggestions(JSON.parse(text)) });
   } catch (e) {
     console.error("Gemini error:", e);
     return c.json({ error: "Failed to fetch AI suggestions." }, 500);

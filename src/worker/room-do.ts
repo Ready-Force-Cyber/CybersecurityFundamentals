@@ -33,6 +33,7 @@ import {
 } from "../lib/closecall";
 import { CLOSE_CALL_ITEMS } from "../server-data/closecall-items";
 import { quizLockUntil, LONG_LOCK_MS } from "../lib/live-lock";
+import { findPlayer, hasOwnPlayer } from "../lib/player-auth";
 
 // One Durable Object instance per room code. Holds the live session state that
 // the in-memory Map held in the Node server — but durably and consistently,
@@ -223,9 +224,9 @@ export class RoomDO {
       // shouldn't be there). Their token stops working at once.
       case "remove": {
         const id = String(body.playerId ?? "");
-        if (!r.players[id]) return json({ error: "That player isn't in this session." }, 404);
+        if (!hasOwnPlayer(r.players, id)) return json({ error: "That player isn't in this session." }, 404);
         delete r.players[id];
-        if (r.closecall?.guesses[id] !== undefined) {
+        if (r.closecall && Object.prototype.hasOwnProperty.call(r.closecall.guesses, id)) {
           const { [id]: _gone, ...guesses } = r.closecall.guesses;
           r.closecall = { ...r.closecall, guesses };
         }
@@ -235,8 +236,8 @@ export class RoomDO {
 
       // A student leaves before the start (wrong class): off the roster.
       case "leave": {
-        const p = r.players[body.playerId];
-        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const p = findPlayer(r.players, body.playerId, body.playerToken);
+        if (!p) return json({ error: "Invalid player." }, 403);
         if (r.status !== "waiting") return json({ error: "The session has already started." }, 409);
         delete r.players[p.id];
         await this.save(r);
@@ -284,8 +285,8 @@ export class RoomDO {
       // no longer can.
       case "quiz-next":
       case "quiz-answer": {
-        const p = r.players[body.playerId];
-        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const p = findPlayer(r.players, body.playerId, body.playerToken);
+        if (!p) return json({ error: "Invalid player." }, 403);
         const now = Date.now();
         const result =
           action === "quiz-next"
@@ -303,8 +304,8 @@ export class RoomDO {
 
       // The player's answer review, once the session is over.
       case "quiz-review": {
-        const p = r.players[body.playerId];
-        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const p = findPlayer(r.players, body.playerId, body.playerToken);
+        if (!p) return json({ error: "Invalid player." }, 403);
         const result = quizReview(r, p, Date.now());
         return json(result.body, result.status);
       }
@@ -336,8 +337,8 @@ export class RoomDO {
         if (r.mode !== "gameshow" || !r.gameshow) {
           return json({ error: "This session is not in game-show mode." }, 409);
         }
-        const p = r.players[body.playerId];
-        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const p = findPlayer(r.players, body.playerId, body.playerToken);
+        if (!p) return json({ error: "Invalid player." }, 403);
         if (r.gameshow.phase !== "question") {
           return json({ error: "There is no question to answer right now." }, 409);
         }
@@ -367,8 +368,8 @@ export class RoomDO {
           return json({ error: "This session is not a Close Call game." }, 409);
         }
         if (r.status !== "started") return json({ error: "The game isn't running right now." }, 409);
-        const p = r.players[body.playerId];
-        if (!p || p.token !== body.playerToken) return json({ error: "Invalid player." }, 403);
+        const p = findPlayer(r.players, body.playerId, body.playerToken);
+        if (!p) return json({ error: "Invalid player." }, 403);
         const result = submitGuess(r.closecall, p.id, body.guess);
         if (!result.ok) return json({ error: result.error }, result.status);
         r.closecall = result.state;
@@ -386,8 +387,8 @@ export class RoomDO {
         if (!result.ok) return json({ error: result.error }, result.status);
         r.closecall = result.state;
         for (const entry of result.result.entries) {
+          if (!hasOwnPlayer(r.players, entry.playerId)) continue;
           const p = r.players[entry.playerId];
-          if (!p) continue;
           p.score += entry.points;
           p.history.push({
             question: { id: item.id, question: item.prompt, concept: item.concept, difficulty: "medium" },

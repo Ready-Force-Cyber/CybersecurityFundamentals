@@ -7,7 +7,18 @@ import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import type { Question } from "./src/constants";
 import { CYBER_QUESTIONS } from "./src/server-data/question-bank";
-import { computeMetrics, anonymizeMetrics } from "./src/lib/metrics";
+import { computeMetrics, anonymizeMetrics, cleanSuggestions } from "./src/lib/metrics";
+import { tokensMatch } from "./src/lib/player-auth";
+import {
+  type RateTable,
+  FAILED_SIGN_IN_KEY,
+  FAILED_SIGN_IN_LIMIT,
+  FAILED_SIGN_IN_WINDOW_MS,
+  SIGN_IN_PAUSED_MESSAGE,
+  isOverLimit,
+  rateKeyForAddress,
+  recordHit,
+} from "./src/lib/rate-limit";
 import { normalizeTimePerQuestion, SESSION_RETENTION_MS } from "./src/lib/session-settings";
 import { normalizeDisplayName } from "./src/lib/display-name";
 import { isAllowedName, NAME_NOT_ALLOWED } from "./src/lib/name-filter";
@@ -77,10 +88,19 @@ function createToken(): string {
   return `${exp}.${sig}`;
 }
 
+/**
+ * The one way a token is written: its expiry time in digits, a dot, and 64
+ * lower-case hex characters. Anything else is refused outright. Hex decodes
+ * from capitals too (and stops quietly at the first bad character), so without
+ * this a signed-out token came back to life with its signature retyped in
+ * capitals: the sign-out list holds the signature exactly as issued.
+ */
+const TOKEN_SHAPE = /^\d{1,15}\.[0-9a-f]{64}$/;
+
 function verifyToken(token: string): boolean {
   if (!APP_PASSWORD) return false;
-  const [exp, sig] = (token || "").split(".");
-  if (!exp || !sig) return false;
+  if (typeof token !== "string" || !TOKEN_SHAPE.test(token)) return false;
+  const [exp, sig] = token.split(".");
   const expected = crypto.createHmac("sha256", TOKEN_SECRET).update(exp).digest("hex");
   try {
     if (!crypto.timingSafeEqual(Buffer.from(sig, "hex"), Buffer.from(expected, "hex"))) {
@@ -121,18 +141,15 @@ function requireInstructor(req: express.Request, res: express.Response): boolean
   return true;
 }
 
-// Simple in-memory rate limiter per key.
-const requestLog = new Map<string, number[]>();
+// In-memory request limits, by key. The counting is shared with the Worker
+// (src/lib/rate-limit.ts): finished windows are dropped and the table is
+// capped in size, so it can't grow without bound.
+let rateTable: RateTable = {};
+/** Count one request against `key`; true when it is over the limit. */
 function isRateLimited(key: string, limit: number, windowMs: number): boolean {
-  const now = Date.now();
-  const recent = (requestLog.get(key) ?? []).filter((t) => now - t < windowMs);
-  if (recent.length >= limit) {
-    requestLog.set(key, recent);
-    return true;
-  }
-  recent.push(now);
-  requestLog.set(key, recent);
-  return false;
+  const result = recordHit(rateTable, key, limit, windowMs, Date.now());
+  rateTable = result.table;
+  return result.limited;
 }
 
 // ---------------------------------------------------------------------------
@@ -314,10 +331,17 @@ async function startServer() {
   );
   app.use(express.json({ limit: "500kb" }));
 
+  // API replies carry class rosters, scores and (for an instructor) the
+  // answer key. None of it should be kept by a browser or anything in between.
+  app.use("/api", (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  });
+
   // ---- Auth -------------------------------------------------------------
   app.post("/api/auth/login", (req, res) => {
-    const ip = req.ip ?? "unknown";
-    // 5 attempts per IP per minute.
+    // 5 attempts a minute from one address (one /64 for IPv6).
+    const ip = rateKeyForAddress(req.ip);
     if (isRateLimited(`login:${ip}`, 5, 60 * 1000)) {
       return res.status(429).json({ error: "Too many attempts. Try again later." });
     }
@@ -326,8 +350,14 @@ async function startServer() {
         error: "Instructor sign-in is not configured. Set APP_PASSWORD on the server.",
       });
     }
+    // And a cap on wrong passwords from everyone together, which someone with
+    // many addresses can't spread their guesses around.
+    if (isOverLimit(rateTable, FAILED_SIGN_IN_KEY, FAILED_SIGN_IN_LIMIT, Date.now())) {
+      return res.status(429).json({ error: SIGN_IN_PAUSED_MESSAGE });
+    }
     const { password } = req.body ?? {};
     if (typeof password !== "string" || !safeCompare(password, APP_PASSWORD)) {
+      isRateLimited(FAILED_SIGN_IN_KEY, FAILED_SIGN_IN_LIMIT, FAILED_SIGN_IN_WINDOW_MS);
       return res.status(401).json({ error: "Incorrect password." });
     }
     res.json({ token: createToken() });
@@ -450,6 +480,7 @@ async function startServer() {
       .map((r) => ({
         code: r.code,
         status: r.status,
+        mode: r.mode,
         difficulty: r.difficulty,
         playerCount: r.players.size,
         createdAt: r.createdAt,
@@ -471,7 +502,7 @@ async function startServer() {
     }
     // At most 60 joins a minute from one network address: plenty for a class
     // sharing a school connection, but it stops a script flooding a session.
-    if (isRateLimited(`join:${req.ip ?? "unknown"}`, 60, 60 * 1000)) {
+    if (isRateLimited(`join:${rateKeyForAddress(req.ip)}`, 60, 60 * 1000)) {
       return res.status(429).json({ error: "Lots of people are joining from this network. Wait a minute and try again." });
     }
     const name = normalizeDisplayName(req.body?.name);
@@ -511,7 +542,7 @@ async function startServer() {
     if (!room) return res.status(404).json({ error: "Session not found." });
     const { playerId, playerToken } = req.body ?? {};
     const player = room.players.get(playerId);
-    if (!player || player.token !== playerToken) return res.status(403).json({ error: "Invalid player." });
+    if (!player || !tokensMatch(playerToken, player.token)) return res.status(403).json({ error: "Invalid player." });
     if (room.status !== "waiting") return res.status(409).json({ error: "The session has already started." });
     room.players.delete(player.id);
     res.json({ ok: true });
@@ -571,7 +602,7 @@ async function startServer() {
     }
     const { playerId, playerToken, answer } = req.body ?? {};
     const player = room.players.get(playerId);
-    if (!player || player.token !== playerToken) {
+    if (!player || !tokensMatch(playerToken, player.token)) {
       return res.status(403).json({ error: "Invalid player." });
     }
     if (room.gameshow.phase !== "question") {
@@ -606,7 +637,7 @@ async function startServer() {
     }
     const { playerId, playerToken, guess } = req.body ?? {};
     const player = room.players.get(playerId);
-    if (!player || player.token !== playerToken) {
+    if (!player || !tokensMatch(playerToken, player.token)) {
       return res.status(403).json({ error: "Invalid player." });
     }
     const result = submitGuess(room.closecall, player.id, guess);
@@ -733,7 +764,7 @@ async function startServer() {
     }
     const { playerId, playerToken } = req.body ?? {};
     const player = room.players.get(playerId);
-    if (!player || player.token !== playerToken) {
+    if (!player || !tokensMatch(playerToken, player.token)) {
       res.status(403).json({ error: "Invalid player." });
       return null;
     }
@@ -770,22 +801,47 @@ async function startServer() {
   });
 
   // ---- Metrics + AI -----------------------------------------------------
+  /**
+   * The players on record for reports, each tagged with their session code:
+   * every session, or just one when `only` names it. Null when `only` names
+   * a session that isn't on record.
+   */
+  const reportPlayers = (only?: string) => {
+    sweepRooms();
+    if (only && !rooms.has(only)) return null;
+    return [...rooms.values()]
+      .filter((r) => !only || r.code === only)
+      .flatMap((r) => [...r.players.values()].map((p) => ({ ...p, session: r.code })));
+  };
+  const sessionCode = (value: unknown): string | undefined =>
+    typeof value === "string" && /^[A-Za-z0-9]{1,12}$/.test(value) ? value.toUpperCase() : undefined;
+
   app.get("/api/metrics", (req, res) => {
     if (!requireInstructor(req, res)) return;
-    const allPlayers = [...rooms.values()].flatMap((r) => [...r.players.values()]);
-    res.json(computeMetrics(allPlayers));
+    // ?session=CODE narrows the report to one class.
+    const players = reportPlayers(sessionCode(req.query.session));
+    if (!players) return res.status(404).json({ error: "Session not found." });
+    // aiConfigured lets the page say "not set up" instead of asking and failing.
+    res.json({ ...computeMetrics(players), aiConfigured: Boolean(process.env.GEMINI_API_KEY) });
   });
 
   app.post("/api/metrics/analyze", async (req, res) => {
     try {
       if (!requireInstructor(req, res)) return;
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({ error: "AI suggestions are not configured." });
+      }
       if (isRateLimited("metrics", 10, 10 * 60 * 1000)) {
         return res.status(429).json({ error: "Too many requests. Try again later." });
       }
       // The server works out the numbers itself (never trusting what the
       // browser sends) and sends only class totals: no student names or ids.
-      const allPlayers = [...rooms.values()].flatMap((r) => [...r.players.values()]);
-      const metrics = anonymizeMetrics(computeMetrics(allPlayers));
+      // The only thing taken from the request is which session to look at.
+      const players = reportPlayers(sessionCode(req.body?.session));
+      if (!players) return res.status(404).json({ error: "Session not found." });
+      const metrics = anonymizeMetrics(computeMetrics(players));
+      // Nothing answered yet: there is nothing to advise on, so don't ask.
+      if (metrics.totalQuestionsAttempted === 0) return res.json({ suggestions: [] });
       const response = await ai.models.generateContent({
         model: "gemini-3.5-flash",
         contents: `You are an expert instructional designer and game metric analyst. Based on the following metrics, suggest 3 practical improvements for the assessment or teaching plan.
@@ -817,7 +873,8 @@ Provide your analysis in JSON format with an array of "suggestions", each contai
       });
       const suggestionsStr = response.text;
       if (!suggestionsStr) throw new Error("No response from AI");
-      res.json(JSON.parse(suggestionsStr));
+      // Pass on only the titles and descriptions, not whatever came back.
+      res.json({ suggestions: cleanSuggestions(JSON.parse(suggestionsStr)) });
     } catch (e) {
       console.error("Gemini Error:", e);
       res.status(500).json({ error: "Failed to fetch AI suggestions." });
@@ -825,9 +882,22 @@ Provide your analysis in JSON format with an array of "suggestions", each contai
   });
 
   // ---- Static / Vite ----------------------------------------------------
+  // In development this process also serves the project's source files
+  // (through Vite), the answer key among them, so by default it answers only
+  // on this computer. Set HOST=0.0.0.0 to open it to the network on purpose.
+  // A production build serves only the built site, and hosting needs every
+  // interface, so it keeps 0.0.0.0.
+  const HOST = process.env.HOST || (production ? "0.0.0.0" : "127.0.0.1");
+  const localOnly = HOST === "127.0.0.1" || HOST === "localhost";
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // Vite's live-reload socket has its own port and would otherwise
+        // listen on every interface. (Left alone when live reload is off.)
+        ...(localOnly && process.env.DISABLE_HMR !== "true" ? { hmr: { host: "127.0.0.1" } } : {}),
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -839,8 +909,8 @@ Provide your analysis in JSON format with an array of "suggestions", each contai
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Server running on http://localhost:${PORT}${localOnly ? " (this computer only)" : ""}`);
     if (!APP_PASSWORD) {
       console.warn(
         "APP_PASSWORD is not set: instructor sign-in is disabled. Set it in the environment or in .env.",

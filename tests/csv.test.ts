@@ -82,7 +82,7 @@ describe("studentsToCsv", () => {
     const lines = csv.split("\r\n");
     expect(lines).toHaveLength(3);
     expect(lines[0]).toBe(STUDENT_CSV_HEADERS.map((h) => `"${h}"`).join(","));
-    expect(lines[1]).toBe('"Alice","300","4","3","75","42"');
+    expect(lines[1]).toBe('"Alice","300","4","3","75","42",""');
     expect(lines[2]).toContain('"Bob"');
   });
 
@@ -94,8 +94,14 @@ describe("studentsToCsv", () => {
     const csv = studentsToCsv([student({ name: "Doe, Jane" })]);
     const dataRow = csv.split("\r\n")[1];
     expect(dataRow.startsWith('"Doe, Jane",')).toBe(true);
-    // Header has 6 columns; the quoted comma must not add a 7th.
-    expect(dataRow.match(/","/g)?.length).toBe(5);
+    // Header has 7 columns; the quoted comma must not add an 8th.
+    expect(dataRow.match(/","/g)?.length).toBe(6);
+  });
+
+  it("puts the session code in the last column", () => {
+    const csv = studentsToCsv([student({ session: "ABCDEF" })]);
+    expect(csv.split("\r\n")[0].endsWith('"Session"')).toBe(true);
+    expect(csv.split("\r\n")[1].endsWith('"ABCDEF"')).toBe(true);
   });
 });
 
@@ -103,6 +109,16 @@ describe("csvFilename", () => {
   it("includes the date", () => {
     expect(csvFilename(new Date("2026-08-16T12:00:00Z"))).toBe(
       "ready-force-labs-results-2026-08-16.csv",
+    );
+  });
+
+  it("names the session when the export is one session's results", () => {
+    expect(csvFilename(new Date("2026-08-16T12:00:00Z"), "abcdef")).toBe(
+      "ready-force-labs-results-ABCDEF-2026-08-16.csv",
+    );
+    // Only letters and digits reach the file name.
+    expect(csvFilename(new Date("2026-08-16T12:00:00Z"), "../x")).toBe(
+      "ready-force-labs-results-X-2026-08-16.csv",
     );
   });
 });

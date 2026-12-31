@@ -562,4 +562,52 @@ describe("session lifecycle", () => {
     });
     expect(joinRes.status).toBe(404);
   });
+
+  it("narrows the reports to one session and names each student's session", async () => {
+    const { token } = (await (await login("10.0.0.71")).json()) as { token: string };
+    const create = async () =>
+      ((await (
+        await fetch(`${BASE}/api/session`, {
+          method: "POST",
+          headers: authHeaders(token),
+          body: JSON.stringify({ questionCount: 3 }),
+        })
+      ).json()) as { code: string }).code;
+    const join = (code: string, name: string, ip: string) =>
+      fetch(`${BASE}/api/session/${code}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+        body: JSON.stringify({ name }),
+      });
+    const first = await create();
+    const second = await create();
+    await join(first, "Ada", "10.0.0.72");
+    await join(second, "Bo", "10.0.0.73");
+
+    const one = (await (
+      await fetch(`${BASE}/api/metrics?session=${first.toLowerCase()}`, { headers: authHeaders(token) })
+    ).json()) as any;
+    expect(one.totalStudents).toBe(1);
+    expect(one.students[0]).toMatchObject({ name: "Ada", session: first });
+    expect(typeof one.aiConfigured).toBe("boolean");
+
+    const all = (await (await fetch(`${BASE}/api/metrics`, { headers: authHeaders(token) })).json()) as any;
+    const sessionsSeen = all.students.map((s: any) => s.session);
+    expect(sessionsSeen).toContain(first);
+    expect(sessionsSeen).toContain(second);
+    // Nothing a player keeps private (their token) reaches the report.
+    expect(JSON.stringify(all)).not.toContain("playerToken");
+    expect(Object.keys(all.students[0]).sort()).toEqual(
+      ["accuracy", "attempted", "completionTime", "correct", "name", "score", "session", "uid", "wrongQuestions"],
+    );
+
+    expect((await fetch(`${BASE}/api/metrics?session=ZZZZZZ`, { headers: authHeaders(token) })).status).toBe(404);
+
+    const { sessions } = (await (await fetch(`${BASE}/api/sessions`, { headers: authHeaders(token) })).json()) as any;
+    expect(sessions.find((s: any) => s.code === first)).toMatchObject({ mode: "quiz", playerCount: 1 });
+
+    for (const code of [first, second]) {
+      await fetch(`${BASE}/api/session/${code}`, { method: "DELETE", headers: authHeaders(token) });
+    }
+  });
 });

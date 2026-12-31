@@ -1,5 +1,4 @@
 import { useState, useEffect, useRef, useMemo, useCallback, type ReactNode } from "react";
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 import { motion, AnimatePresence, useReducedMotion, MotionConfig } from "motion/react";
 import {
   Shield,
@@ -42,7 +41,6 @@ import {
   difficultyAvailability,
   type SoloDifficulty,
 } from "./lib/questions";
-import { studentsToCsv, csvFilename } from "./lib/csv";
 import {
   getMissedQuestions,
   nextConceptId,
@@ -56,7 +54,7 @@ import {
 import { DIFFICULTY_THEMES } from "./lib/difficulty-theme";
 import { parseStatsBook, recordRound, type StatsBook } from "./lib/skill-stats";
 import { seededRng } from "./lib/quiz";
-import { learnerStandardTags, standardsCoverage } from "./lib/standards";
+import { learnerStandardTags } from "./lib/standards";
 import { MAX_DISPLAY_NAME, looksLikeFullName } from "./lib/display-name";
 import { SoloMap, CONCEPTS } from "./components/SoloMap";
 import { DifficultyShift, useDifficultyShift } from "./components/DifficultyShift";
@@ -71,6 +69,7 @@ import { SoloReview } from "./components/SoloReview";
 import { lobbyMusic } from "./lib/lobby-music";
 import { HostPanel } from "./components/admin/HostPanel";
 import { SessionsPanel } from "./components/admin/SessionsPanel";
+import { ReportsPanel } from "./components/admin/ReportsPanel";
 import { SettingsPanel } from "./components/admin/SettingsPanel";
 import { ConsoleTabs, type ConsoleTab } from "./components/admin/ConsoleTabs";
 import { DEFAULT_PREFS, loadPrefs, savePrefs, type InstructorPrefs } from "./lib/instructor-prefs";
@@ -170,10 +169,6 @@ export default function App() {
       savePrefs(next);
       return next;
     });
-  const [metricsLoading, setMetricsLoading] = useState(false);
-  const [metricsUpdatedAt, setMetricsUpdatedAt] = useState<number | null>(null);
-  const [metricsData, setMetricsData] = useState<any>(null);
-  const [aiSuggestions, setAiSuggestions] = useState<{title: string, description: string}[] | null>(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [score, setScore] = useState(0);
   const [timeLeft, setTimeLeft] = useState(20);
@@ -523,6 +518,9 @@ export default function App() {
     };
   }, [isAdmin]);
 
+  // Bumped to fetch the session list again right now (Reports' Refresh).
+  const [sessionsRefresh, setSessionsRefresh] = useState(0);
+
   // Admin dashboard — poll the list of active sessions.
   useEffect(() => {
     if (gameState !== "lobby" || !isAdmin) return;
@@ -543,7 +541,7 @@ export default function App() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [gameState, isAdmin, adminTab]);
+  }, [gameState, isAdmin, adminTab, sessionsRefresh]);
 
   useEffect(() => {
     if (
@@ -882,23 +880,6 @@ export default function App() {
     }
   };
 
-  // Build the results CSV in the browser and hand it to the user as a
-  // download — no server round-trip needed, the data is already loaded.
-  const downloadResultsCsv = () => {
-    if (!metricsData?.students?.length) return;
-    const csv = studentsToCsv(metricsData.students);
-    // Prepend a BOM so Excel opens UTF-8 names (accents etc.) correctly.
-    const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = csvFilename();
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
   const copyRoomCode = async () => {
     try {
       await navigator.clipboard.writeText(roomId);
@@ -908,38 +889,6 @@ export default function App() {
       // Clipboard may be unavailable; the code is shown on screen regardless.
     }
   };
-
-  /**
-   * Load the reports. The numbers are fetched every time (they change with
-   * every session); the AI suggestions only when asked or not yet loaded,
-   * since that call is slow and rate-limited.
-   */
-  const fetchMetricsAndAI = async (withAI = true) => {
-    setMetricsLoading(true);
-    try {
-      const computedMetrics = await api.getMetrics();
-      setMetricsData(computedMetrics);
-      setMetricsUpdatedAt(Date.now());
-      if (withAI) {
-        try {
-          const aiData = await api.analyzeMetrics();
-          if (aiData.suggestions) setAiSuggestions(aiData.suggestions);
-        } catch (e) {
-          console.error("Failed to fetch AI suggestions:", e);
-        }
-      }
-    } catch (error) {
-      console.error("Error fetching metrics:", error);
-    } finally {
-      setMetricsLoading(false);
-    }
-  };
-
-  // Fresh numbers each time the Reports tab is opened (they used to load once
-  // per sign-in, so results from a class just finished never showed).
-  useEffect(() => {
-    if (adminTab === "reports") void fetchMetricsAndAI(!aiSuggestions);
-  }, [adminTab]);
 
   const handleDeleteRoom = async (code: string) => {
     await api.deleteSession(code);
@@ -1987,242 +1936,11 @@ export default function App() {
                 )}
 
                 {adminTab === "reports" && (
-                  <div className="space-y-5">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <h3 className="text-2xl font-bold text-slate-900 tracking-tight">Reports</h3>
-                        <p className="text-sm text-slate-500 mt-1">
-                          How students are doing across sessions, and how the question bank lines up with the standards.
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <p className="text-xs text-slate-500" aria-live="polite">
-                          {metricsLoading
-                            ? "Updating…"
-                            : metricsUpdatedAt
-                              ? `Updated ${new Date(metricsUpdatedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
-                              : ""}
-                        </p>
-                        <button
-                          onClick={() => void fetchMetricsAndAI(true)}
-                          disabled={metricsLoading}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold rounded-xl text-sm disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
-                        >
-                          <RotateCcw className="w-4 h-4" aria-hidden="true" /> Refresh
-                        </button>
-                      </div>
-                    </div>
-                <div className="flex flex-col gap-6">
-                  {metricsLoading ? (
-                    <div className="p-12 text-center text-slate-500">Loading metrics...</div>
-                  ) : metricsData ? (
-                    <div className="space-y-8">
-                       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                          <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm">
-                             <p className="text-xs font-bold text-slate-500 uppercase">Total Students</p>
-                             <p className="text-3xl font-bold text-blue-600 mt-2">{metricsData.totalStudents}</p>
-                          </div>
-                          <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm">
-                             <p className="text-xs font-bold text-slate-500 uppercase">Avg Score</p>
-                             <p className="text-3xl font-bold text-emerald-600 mt-2">{metricsData.averageScore}</p>
-                          </div>
-                          <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm">
-                             <p className="text-xs font-bold text-slate-500 uppercase">Total Attempts</p>
-                             <p className="text-3xl font-bold text-indigo-600 mt-2">{metricsData.totalQuestionsAttempted}</p>
-                          </div>
-                          <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm">
-                             <p className="text-xs font-bold text-slate-500 uppercase">Global Accuracy</p>
-                             <p className="text-3xl font-bold text-amber-600 mt-2">{metricsData.accuracy}%</p>
-                          </div>
-                       </div>
-                       
-                       <div className="grid md:grid-cols-2 gap-6">
-                         <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm space-y-4">
-                           <h3 className="text-lg font-bold text-slate-800">Skill Breakdown</h3>
-                           <div className="h-64 mt-4 w-full">
-                             <ResponsiveContainer width="100%" height="100%">
-                               <BarChart data={Object.entries(metricsData.skillBreakdown || {}).map(([name, stats]: any) => ({ name: name.charAt(0).toUpperCase() + name.slice(1), Accuracy: Math.round((stats.correct/stats.attempted)*100) }))}>
-                                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
-                                 <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#64748B', fontSize: 12}} dy={10} />
-                                 <YAxis axisLine={false} tickLine={false} tick={{fill: '#64748B', fontSize: 12}} dx={-10} domain={[0, 100]} />
-                                 <Tooltip contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)' }} cursor={{fill: '#F1F5F9'}} />
-                                 <Bar dataKey="Accuracy" fill="#3B82F6" radius={[4, 4, 0, 0]} maxBarSize={50} />
-                               </BarChart>
-                             </ResponsiveContainer>
-                           </div>
-                         </div>
-                         <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm space-y-4">
-                            <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
-                               AI Analyst Suggestions
-                            </h3>
-                            {aiSuggestions ? (
-                              <div className="space-y-4">
-                                 {aiSuggestions.map((s, i) => (
-                                    <div key={i} className="p-4 bg-blue-50 border border-blue-100 rounded-xl">
-                                       <h4 className="font-bold text-blue-900 mb-1">{s.title}</h4>
-                                       <p className="text-sm text-blue-800">{s.description}</p>
-                                    </div>
-                                 ))}
-                              </div>
-                            ) : (
-                              <div className="text-slate-500 text-sm">Consulting AI Analyst...</div>
-                            )}
-                         </div>
-                       </div>
-                       
-                       {/* Curriculum coverage — what a district or funder asks for. */}
-                       <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm space-y-4">
-                          <div>
-                            <h3 className="text-lg font-bold text-slate-800">Standards Coverage</h3>
-                            <p className="text-sm text-slate-500">
-                              Alignment of the {bankQuestions.length}-question bank to both anchors Project AIDE
-                              asks for: student-learning standards and the workforce framework.
-                            </p>
-                            <p className="text-xs text-slate-400 mt-1">
-                              Student-standard identifiers follow AIDE's K-12 crosswalk and are representative:
-                              confirm them against the current published standards, and add your state's
-                              CS / digital-literacy standards.
-                            </p>
-                          </div>
-                          {(() => {
-                            const coverage = standardsCoverage(bankQuestions);
-                            const groups = [
-                              { label: "Student · CSTA K-12 CS Standards", rows: coverage.csta },
-                              { label: "Student · ISTE Standards for Students", rows: coverage.iste },
-                              { label: "Student · CYBER.ORG K-12 Cybersecurity", rows: coverage.cyberOrg },
-                              { label: "Workforce · NICE Framework", rows: coverage.nice },
-                              { label: "Workforce · CompTIA Security+ (SY0-701)", rows: coverage.securityPlus },
-                            ];
-                            return (
-                              <div className="grid md:grid-cols-2 gap-6">
-                                {groups.map((g) => (
-                                  <div key={g.label} className="space-y-2">
-                                    <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                                      {g.label}
-                                    </p>
-                                    {g.rows.length === 0 ? (
-                                      <p className="text-sm text-slate-400">No alignment recorded.</p>
-                                    ) : (
-                                      <ul className="space-y-2">
-                                        {g.rows.map((r) => (
-                                          <li
-                                            key={r.standard}
-                                            className="flex items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-xl"
-                                          >
-                                            <span className="text-sm text-slate-700">{r.standard}</span>
-                                            <span className="text-xs font-mono font-bold text-slate-500 whitespace-nowrap">
-                                              {r.questionCount} q
-                                            </span>
-                                          </li>
-                                        ))}
-                                      </ul>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                       </div>
-
-                       <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm space-y-4">
-                          <div>
-                            <h3 className="text-lg font-bold text-slate-800">Most Missed Questions</h3>
-                            <p className="text-sm text-slate-500">Where the class struggled most — start reteaching here.</p>
-                          </div>
-                          {metricsData.questionStats?.length ? (
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-sm">
-                                <thead>
-                                  <tr className="text-left text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200">
-                                    <th scope="col" className="py-2 pr-4">Question</th>
-                                    <th scope="col" className="py-2 px-4 whitespace-nowrap">Concept</th>
-                                    <th scope="col" className="py-2 px-4 text-right whitespace-nowrap">Correct</th>
-                                    <th scope="col" className="py-2 pl-4 text-right whitespace-nowrap">Missed</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {metricsData.questionStats.map((q: any) => (
-                                    <tr key={q.id} className="border-b border-slate-100 last:border-0">
-                                      <td className="py-3 pr-4 text-slate-800 max-w-md">{q.question}</td>
-                                      <td className="py-3 px-4 whitespace-nowrap">
-                                        <span className="px-2 py-1 rounded-lg bg-slate-100 text-slate-600 text-xs font-semibold">
-                                          {String(q.concept).replace(/_/g, " ")}
-                                        </span>
-                                      </td>
-                                      <td className="py-3 px-4 text-right font-mono text-slate-600 whitespace-nowrap">
-                                        {q.correct}/{q.attempted}
-                                      </td>
-                                      <td className="py-3 pl-4 text-right whitespace-nowrap">
-                                        <span className={cn(
-                                          "font-bold font-mono",
-                                          q.percentMissed >= 50 ? "text-rose-600"
-                                            : q.percentMissed >= 25 ? "text-amber-600"
-                                            : "text-emerald-600",
-                                        )}>
-                                          {q.percentMissed}%
-                                        </span>
-                                      </td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          ) : (
-                            <p className="text-slate-500 text-sm">No question data yet — results appear once students have answered.</p>
-                          )}
-                       </div>
-
-                       <div className="p-6 bg-white border border-slate-200 rounded-3xl shadow-sm space-y-4">
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <h3 className="text-lg font-bold text-slate-800">Student Profiles & Assessment Logs</h3>
-                            <button
-                              onClick={downloadResultsCsv}
-                              disabled={!metricsData.students?.length}
-                              title="Export results as a CSV for your gradebook"
-                              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 font-bold rounded-xl transition-colors text-sm flex items-center gap-2"
-                            >
-                              Download CSV
-                            </button>
-                          </div>
-                          <div className="grid gap-4">
-                            {metricsData.students?.map((s: any) => (
-                              <div key={s.uid} className="p-4 bg-slate-50 rounded-2xl flex flex-col md:flex-row gap-6 border border-slate-200">
-                                 <div className="w-full md:w-1/3 space-y-2">
-                                    <p className="text-sm font-bold text-slate-500 uppercase tracking-widest">{s.name}</p>
-                                    <div className="flex gap-4">
-                                      <div>
-                                        <p className="text-[10px] text-slate-500 uppercase font-bold">Score</p>
-                                        <p className="text-xl font-bold text-blue-600">{s.score}</p>
-                                      </div>
-                                      <div>
-                                        <p className="text-[10px] text-slate-500 uppercase font-bold">Total Time</p>
-                                        <p className="text-xl font-bold text-slate-700">{s.completionTime}s</p>
-                                      </div>
-                                    </div>
-                                 </div>
-                                 <div className="w-full md:w-2/3">
-                                    <p className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Needs Improvement ({s.wrongQuestions.length})</p>
-                                    {s.wrongQuestions.length > 0 ? (
-                                      <ul className="list-disc list-inside text-sm text-slate-600 space-y-1">
-                                        {s.wrongQuestions.map((wq: string, idx: number) => (
-                                          <li key={idx} className="truncate">{wq}</li>
-                                        ))}
-                                      </ul>
-                                    ) : (
-                                       <p className="text-sm text-emerald-600 font-bold">Perfect accuracy!</p>
-                                    )}
-                                 </div>
-                              </div>
-                            ))}
-                            {(!metricsData.students || metricsData.students.length === 0) && (
-                               <p className="text-slate-500 text-sm">No student data available yet.</p>
-                            )}
-                          </div>
-                       </div>
-                    </div>
-                  ) : null}
-                </div>
-                  </div>
+                  <ReportsPanel
+                    questions={bankQuestions}
+                    sessions={allRooms.map((r) => ({ ...r, code: r.code ?? r.id }))}
+                    onRefreshSessions={() => setSessionsRefresh((n) => n + 1)}
+                  />
                 )}
 
                 {adminTab === "settings" && (

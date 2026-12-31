@@ -260,9 +260,11 @@ export const api = {
       body: JSON.stringify({ playerId, playerToken }),
     }),
 
-  getMetrics: (): Promise<any> => req("/api/metrics", {}, true),
+  /** Class results: every session on record, or one when a code is given. */
+  getMetrics: (session?: string): Promise<any> =>
+    req(`/api/metrics${session ? `?session=${encodeURIComponent(session)}` : ""}`, {}, true),
 
   /** AI teaching suggestions. The server builds an anonymous summary itself. */
-  analyzeMetrics: (): Promise<{ suggestions: { title: string; description: string }[] }> =>
-    req("/api/metrics/analyze", { method: "POST", body: "{}" }, true),
+  analyzeMetrics: (session?: string): Promise<{ suggestions: { title: string; description: string }[] }> =>
+    req("/api/metrics/analyze", { method: "POST", body: JSON.stringify(session ? { session } : {}) }, true),
 };

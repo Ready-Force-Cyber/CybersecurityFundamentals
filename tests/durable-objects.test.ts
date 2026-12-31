@@ -826,3 +826,126 @@ describe("RoomDO — retention", () => {
     expect(await s.storage.get("room")).toBeUndefined();
   });
 });
+
+// A session's players are a plain object keyed by id. A plain object also
+// answers to "__proto__", "constructor" and friends, none of which has a
+// token, so a request with one of those ids and no token used to pass the
+// player check and be handed JavaScript's base object as its player.
+describe("RoomDO — a player id that is really a built-in property", () => {
+  const BUILT_INS = ["__proto__", "constructor", "toString", "hasOwnProperty", "valueOf"];
+  const fakeBodies = (extra: Record<string, unknown> = {}) =>
+    BUILT_INS.flatMap((playerId) => [
+      { playerId, ...extra },
+      { playerId, playerToken: undefined, ...extra },
+      { playerId, playerToken: "", ...extra },
+      { playerId, playerToken: null, ...extra },
+    ]);
+  const untouched = () => {
+    const fresh: any = {};
+    expect(fresh.quiz).toBeUndefined();
+    expect(fresh.score).toBeUndefined();
+    expect(fresh.history).toBeUndefined();
+    expect(Object.keys(Object.prototype)).toEqual([]);
+  };
+
+  it("is refused by every quiz action, and leaves nothing behind", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "PRTQZZ", questions: CYBER_QUESTIONS, questionCount: 3, timePerQuestion: 0 }));
+    const real: any = await (await room.fetch(req("join", { name: "Alice" }))).json();
+    await room.fetch(req("start", { durationMinutes: 5 }));
+
+    for (const action of ["quiz-next", "quiz-answer", "quiz-review"]) {
+      for (const body of fakeBodies({ answer: "x" })) {
+        expect((await room.fetch(req(action, body))).status).toBe(403);
+      }
+    }
+    untouched();
+
+    // The real player is unaffected and starts at the first question.
+    const auth = { playerId: real.playerId, playerToken: real.playerToken };
+    const first: any = await (await room.fetch(req("quiz-next", auth))).json();
+    expect(first.index).toBe(0);
+    // And a new player in another session is not sharing anyone's progress.
+    const other = new RoomDO(fakeState());
+    await other.fetch(req("create", { code: "PRTQZY", questions: CYBER_QUESTIONS, questionCount: 3, timePerQuestion: 0 }));
+    const bob: any = await (await other.fetch(req("join", { name: "Bob" }))).json();
+    const cy: any = await (await other.fetch(req("join", { name: "Cy" }))).json();
+    await other.fetch(req("start", { durationMinutes: 5 }));
+    await other.fetch(req("quiz-next", { playerId: bob.playerId, playerToken: bob.playerToken }));
+    await other.fetch(req("quiz-answer", { playerId: bob.playerId, playerToken: bob.playerToken, answer: "x" }));
+    const cyFirst: any = await (await other.fetch(req("quiz-next", { playerId: cy.playerId, playerToken: cy.playerToken }))).json();
+    expect(cyFirst.index).toBe(0);
+  });
+
+  it("cannot place a Close Call guess", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "PRTCCZ", mode: "closecall", questionCount: 5 }));
+    await room.fetch(req("join", { name: "Dee" }));
+    await room.fetch(req("start", { durationMinutes: 5 }));
+    for (const body of fakeBodies({ guess: 1 })) {
+      expect((await room.fetch(req("closecall-guess", body))).status).toBe(403);
+    }
+    const state: any = await (await room.fetch(req("state"))).json();
+    expect(state.closecall.lockedIn).toEqual([]);
+    untouched();
+  });
+
+  it("cannot answer in a game show or leave a session", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "PRTGSZ", mode: "gameshow", teamCount: 2, questions: CYBER_QUESTIONS }));
+    await room.fetch(req("join", { name: "Eve" }));
+    for (const body of fakeBodies()) {
+      expect((await room.fetch(req("leave", body))).status).toBe(403);
+    }
+    await room.fetch(req("start", { durationMinutes: 5 }));
+    for (const body of fakeBodies({ answer: "x" })) {
+      const res = await room.fetch(req("answer", body));
+      expect([403, 409]).toContain(res.status);
+      expect(((await res.json()) as any).correct).toBeUndefined();
+    }
+    const state: any = await (await room.fetch(req("state"))).json();
+    expect(state.players).toHaveLength(1);
+    untouched();
+  });
+
+  it("is not a player the instructor can remove", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "PRTRMZ", questions: CYBER_QUESTIONS }));
+    await room.fetch(req("join", { name: "Fay" }));
+    for (const playerId of BUILT_INS) {
+      expect((await room.fetch(req("remove", { playerId }))).status).toBe(404);
+    }
+    expect(((await (await room.fetch(req("state"))).json()) as any).players).toHaveLength(1);
+  });
+
+  it("refuses a real player id with a token that is not text", async () => {
+    const room = new RoomDO(fakeState());
+    await room.fetch(req("create", { code: "PRTTKZ", questions: CYBER_QUESTIONS, questionCount: 3 }));
+    const me: any = await (await room.fetch(req("join", { name: "Gus" }))).json();
+    await room.fetch(req("start", { durationMinutes: 5 }));
+    for (const playerToken of [undefined, null, "", 0, true, [me.playerToken], { length: 32 }, me.playerToken.toUpperCase() + "x"]) {
+      expect((await room.fetch(req("quiz-next", { playerId: me.playerId, playerToken }))).status).toBe(403);
+    }
+    expect((await room.fetch(req("quiz-next", { playerId: me.playerId, playerToken: me.playerToken }))).status).toBe(200);
+  });
+});
+
+describe("GlobalDO — request limits", () => {
+  it("can look at a limit without counting against it", async () => {
+    const g = new GlobalDO(fakeState());
+    const body = { key: "login-failed:all", limit: 2, windowMs: 60_000 };
+    const peek = async () => ((await (await g.fetch(req("rate", { ...body, peek: true }))).json()) as any).limited;
+    for (let i = 0; i < 10; i++) expect(await peek()).toBe(false);
+    await g.fetch(req("rate", body));
+    expect(await peek()).toBe(false);
+    await g.fetch(req("rate", body));
+    expect(await peek()).toBe(true);
+  });
+
+  it("is not fooled by a key named after a built-in property", async () => {
+    const g = new GlobalDO(fakeState());
+    const body = { key: "constructor", limit: 1, windowMs: 60_000 };
+    expect(((await (await g.fetch(req("rate", body))).json()) as any).limited).toBe(false);
+    expect(((await (await g.fetch(req("rate", body))).json()) as any).limited).toBe(true);
+  });
+});

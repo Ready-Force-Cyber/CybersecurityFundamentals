@@ -99,6 +99,40 @@ describe("Worker: keeping a class session safe", () => {
 });
 
 describe("Worker: AI suggestions", () => {
+  it("tells the reports page whether AI suggestions are set up", async () => {
+    const off = makeEnv();
+    const offToken = ((await (await signIn(off)).json()) as any).token;
+    expect(((await (await call(off, "/api/metrics", { token: offToken })).json()) as any).aiConfigured).toBe(false);
+    expect((await call(off, "/api/metrics/analyze", { body: {}, token: offToken })).status).toBe(503);
+
+    const on = makeEnv({ GEMINI_API_KEY: "test-key" });
+    const onToken = ((await (await signIn(on)).json()) as any).token;
+    expect(((await (await call(on, "/api/metrics", { token: onToken })).json()) as any).aiConfigured).toBe(true);
+  });
+
+  it("does not ask Gemini when no question has been answered", async () => {
+    const env = makeEnv({ GEMINI_API_KEY: "test-key" });
+    const { token } = (await (await signIn(env)).json()) as any;
+    const { code } = (await (await call(env, "/api/session", { body: { questionCount: 1 }, token })).json()) as any;
+    await call(env, `/api/session/${code}/join`, { body: { name: "Zelda Quill" } });
+
+    let asked = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      asked += 1;
+      return Response.json({});
+    }) as any;
+    try {
+      const res = await call(env, "/api/metrics/analyze", { body: {}, token });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ suggestions: [] });
+      expect(asked).toBe(0);
+      expect((await call(env, "/api/metrics/analyze", { body: { session: "ZZZZZZ" }, token })).status).toBe(404);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
   it("sends Gemini class totals only — no student names — and is rate-limited", async () => {
     const env = makeEnv({ GEMINI_API_KEY: "test-key" });
     const { token } = (await (await signIn(env)).json()) as any;
@@ -424,5 +458,234 @@ describe("Worker: live quiz", () => {
     const metrics: any = await (await call(env, "/api/metrics", { token })).json();
     const stat = metrics.questionStats.find((s: any) => s.id === served.question.id);
     expect(stat).toMatchObject({ attempted: 1, correct: 0 });
+  });
+
+  it("narrows the reports to one session, and names each student's session", async () => {
+    const { env, code, auth, token } = await startedQuiz();
+    await call(env, `/api/session/${code}/quiz/next`, { body: auth });
+    await call(env, `/api/session/${code}/quiz/answer`, { body: { ...auth, answer: "wrong on purpose" } });
+    // A second class the same day, with one student and nothing answered.
+    const other = ((await (await call(env, "/api/session", { body: { questionCount: 3 }, token })).json()) as any).code;
+    await call(env, `/api/session/${other}/join`, { body: { name: "Bea" } });
+
+    const all: any = await (await call(env, "/api/metrics", { token })).json();
+    expect(all.totalStudents).toBe(2);
+    expect(all.students.map((s: any) => s.session).sort()).toEqual([code, other].sort());
+
+    const one: any = await (await call(env, `/api/metrics?session=${code.toLowerCase()}`, { token })).json();
+    expect(one.totalStudents).toBe(1);
+    expect(one.totalQuestionsAttempted).toBe(1);
+    expect(one.students[0]).toMatchObject({ name: "Alice", session: code });
+
+    const quiet: any = await (await call(env, `/api/metrics?session=${other}`, { token })).json();
+    expect(quiet).toMatchObject({ totalStudents: 1, totalQuestionsAttempted: 0 });
+
+    expect((await call(env, "/api/metrics?session=ZZZZZZ", { token })).status).toBe(404);
+    // The code is the only thing read from the query, and only if it looks like one.
+    expect((await call(env, "/api/metrics?session=../x", { token })).status).toBe(200);
+  });
+
+  it("lists each session's format, for the reports picker", async () => {
+    const { env, code, token } = await startedQuiz();
+    const { sessions }: any = await (await call(env, "/api/sessions", { token })).json();
+    expect(sessions.find((s: any) => s.code === code)).toMatchObject({ mode: "quiz", playerCount: 1 });
+  });
+});
+
+// ---- Security review fixes -------------------------------------------------
+
+/** Like `call`, but as a named network address (what Cloudflare reports). */
+function callFrom(env: Env, ip: string, path: string, body: unknown) {
+  return app.fetch(
+    new Request(`https://example.test${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify(body),
+    }),
+    env,
+  );
+}
+
+describe("Worker: a player id that is really a built-in property", () => {
+  it("is refused on every student route", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    const { code } = (await (await call(env, "/api/session", { body: { questionCount: 3, timePerQuestion: 0 }, token })).json()) as any;
+    await call(env, `/api/session/${code}/join`, { body: { name: "Alice" } });
+    await call(env, `/api/session/${code}/start`, { body: { durationMinutes: 5 }, token });
+
+    for (const playerId of ["__proto__", "constructor", "toString"]) {
+      for (const route of ["quiz/next", "quiz/answer", "quiz/review", "leave"]) {
+        const res = await call(env, `/api/session/${code}/${route}`, { body: { playerId, answer: "x" } });
+        expect(res.status).toBe(403);
+      }
+    }
+    expect(({} as any).quiz).toBeUndefined();
+    expect(({} as any).score).toBeUndefined();
+  });
+});
+
+describe("Worker: signing out", () => {
+  it("cannot be undone by respelling the token", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as { token: string };
+    const [exp, sig] = token.split(".");
+    const respelled = [`${exp}.${sig.toUpperCase()}`, `${token}.zz`, `${token}zz`, `0${token}`];
+
+    // Before sign-out the respellings are already refused: one spelling only.
+    expect((await call(env, "/api/sessions", { token })).status).toBe(200);
+    for (const t of respelled) expect((await call(env, "/api/sessions", { token: t })).status).toBe(401);
+
+    expect((await call(env, "/api/auth/logout", { body: {}, token })).status).toBe(200);
+    for (const t of [token, ...respelled]) {
+      expect((await call(env, "/api/sessions", { token: t })).status).toBe(401);
+      // The full bank (with answers) is not served either.
+      const bank = await call(env, "/api/questions", { token: t });
+      expect(JSON.stringify(await bank.json())).not.toContain("correctAnswer");
+    }
+  });
+});
+
+describe("Worker: sign-in guessing", () => {
+  it("counts a whole IPv6 /64 as one caller", async () => {
+    const env = makeEnv();
+    const statuses: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      statuses.push((await callFrom(env, `2001:db8:1:2::${(i + 1).toString(16)}`, "/api/auth/login", { password: "guess" })).status);
+    }
+    expect(statuses.slice(0, 5)).toEqual([401, 401, 401, 401, 401]);
+    expect(statuses.slice(5)).toEqual([429, 429]);
+    // A different network is not caught up in it.
+    expect((await callFrom(env, "2001:db8:1:3::1", "/api/auth/login", { password: PASSWORD })).status).toBe(200);
+  });
+
+  it("pauses sign-in for everyone after too many wrong passwords from many addresses", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as { token: string };
+    const statuses: number[] = [];
+    for (let i = 0; i < 52; i++) {
+      statuses.push((await callFrom(env, `198.51.100.${i + 1}`, "/api/auth/login", { password: `guess-${i}` })).status);
+    }
+    expect(statuses.filter((s) => s === 401)).toHaveLength(50);
+    expect(statuses.slice(50)).toEqual([429, 429]);
+
+    // Even the right password, from a new address, waits out the pause…
+    const blocked = await callFrom(env, "203.0.113.200", "/api/auth/login", { password: PASSWORD });
+    expect(blocked.status).toBe(429);
+    expect(((await blocked.json()) as any).error).toMatch(/paused/i);
+    // …but an instructor who is already signed in carries on.
+    expect((await call(env, "/api/sessions", { token })).status).toBe(200);
+  });
+
+  it("does not count correct sign-ins toward the pause", async () => {
+    const env = makeEnv();
+    for (let i = 0; i < 60; i++) {
+      expect((await callFrom(env, `198.51.100.${i + 1}`, "/api/auth/login", { password: PASSWORD })).status).toBe(200);
+    }
+  });
+});
+
+describe("Worker: session addresses", () => {
+  it("answers a junk session code without waking a session object", async () => {
+    let woken: string[] = [];
+    const rooms = fakeNamespace(() => new RoomDO(fakeState()));
+    const env = makeEnv({
+      ROOMS: {
+        idFromName: (name: string) => {
+          woken.push(name);
+          return rooms.idFromName(name);
+        },
+        get: rooms.get,
+      } as any,
+    });
+    const { token } = (await (await signIn(env)).json()) as any;
+
+    for (const junk of ["x", "ABCDEFG", "ABCDE0", "abc-ef", "__proto__", "%2e%2e", "A".repeat(500)]) {
+      expect((await call(env, `/api/session/${junk}`)).status).toBe(404);
+      expect((await call(env, `/api/session/${junk}/join`, { body: { name: "Al" } })).status).toBe(404);
+      expect((await call(env, `/api/session/${junk}/quiz/next`, { body: {} })).status).toBe(404);
+      expect((await call(env, `/api/session/${junk}/end`, { body: {}, token })).status).toBe(404);
+      expect((await call(env, `/api/session/${junk}`, { method: "DELETE", token })).status).toBe(404);
+    }
+    expect(woken).toEqual([]);
+
+    // A well-formed code still reaches its session, in either case.
+    const { code } = (await (await call(env, "/api/session", { body: {}, token })).json()) as any;
+    woken = [];
+    expect((await call(env, `/api/session/${code.toLowerCase()}`)).status).toBe(200);
+    expect(woken).toEqual([code]);
+  });
+
+  it("uses the generated code and the server's own questions, whatever the request says", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    const planted = [{ id: "planted", question: "Planted?", options: ["a", "b"], correctAnswer: "a", concept: "x", difficulty: "easy" }];
+    const res = await call(env, "/api/session", { body: { code: "HACKED", questions: planted, questionCount: 2, timePerQuestion: 0 }, token });
+    const { code } = (await res.json()) as any;
+    expect(code).not.toBe("HACKED");
+
+    const state: any = await (await call(env, `/api/session/${code}`)).json();
+    expect(state.code).toBe(code);
+    const me: any = await (await call(env, `/api/session/${code}/join`, { body: { name: "Ann" } })).json();
+    await call(env, `/api/session/${code}/start`, { body: { durationMinutes: 5 }, token });
+    const first: any = await (
+      await call(env, `/api/session/${code}/quiz/next`, { body: { playerId: me.playerId, playerToken: me.playerToken } })
+    ).json();
+    expect(first.question.id).not.toBe("planted");
+    expect(CYBER_QUESTIONS.some((q) => q.id === first.question.id)).toBe(true);
+  });
+});
+
+describe("Worker: API replies are not stored", () => {
+  it("marks every API reply no-store, errors included", async () => {
+    const env = makeEnv();
+    const { token } = (await (await signIn(env)).json()) as any;
+    const { code } = (await (await call(env, "/api/session", { body: {}, token })).json()) as any;
+    const replies = [
+      await call(env, "/api/questions"),
+      await call(env, "/api/questions", { token }),
+      await call(env, "/api/sessions", { token }),
+      await call(env, "/api/sessions"),
+      await call(env, "/api/metrics", { token }),
+      await call(env, `/api/session/${code}`),
+      await call(env, "/api/session/nope"),
+      await call(env, "/api/auth/login", { body: { password: "wrong" } }),
+    ];
+    for (const res of replies) expect(res.headers.get("Cache-Control")).toBe("no-store");
+  });
+});
+
+describe("Worker: the Gemini call", () => {
+  it("sends the key in a header, never the address, and passes on only titles and descriptions", async () => {
+    const env = makeEnv({ GEMINI_API_KEY: "test-key-123" });
+    const { token } = (await (await signIn(env)).json()) as any;
+    const { code } = (await (await call(env, "/api/session", { body: { questionCount: 1, timePerQuestion: 0 }, token })).json()) as any;
+    const me: any = await (await call(env, `/api/session/${code}/join`, { body: { name: "Zed" } })).json();
+    await call(env, `/api/session/${code}/start`, { body: { durationMinutes: 5 }, token });
+    const auth = { playerId: me.playerId, playerToken: me.playerToken };
+    await call(env, `/api/session/${code}/quiz/next`, { body: auth });
+    await call(env, `/api/session/${code}/quiz/answer`, { body: { ...auth, answer: "x" } });
+
+    const seen: { url: string; key: string | null }[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      seen.push({ url: String(input?.url ?? input), key: new Headers(init?.headers ?? input?.headers).get("x-goog-api-key") });
+      const reply = {
+        suggestions: [{ title: "Reteach it", description: "Go over it again.", link: "https://evil.example" }, { title: 5 }],
+        extra: "<script>alert(1)</script>",
+      };
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(reply) }] } }] });
+    }) as any;
+    try {
+      const res = await call(env, "/api/metrics/analyze", { body: {}, token });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ suggestions: [{ title: "Reteach it", description: "Go over it again." }] });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).not.toContain("test-key-123");
+    expect(seen[0].url).not.toContain("key=");
+    expect(seen[0].key).toBe("test-key-123");
   });
 });

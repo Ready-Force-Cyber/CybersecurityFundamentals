@@ -19,6 +19,8 @@ export interface MetricsPlayer {
   name: string;
   score: number;
   history?: MetricsHistoryEntry[];
+  /** The session this player was in, so a report can tell two classes apart. */
+  session?: string;
 }
 
 /** Per-question rollup — the "which questions did my class miss?" view. */
@@ -43,6 +45,8 @@ export interface StudentStat {
   /** 0-100, rounded. */
   accuracy: number;
   wrongQuestions: string[];
+  /** The session code, when the server recorded one. */
+  session?: string;
 }
 
 export interface Metrics {
@@ -118,6 +122,7 @@ export function computeMetrics(players: MetricsPlayer[]): Metrics {
       correct,
       accuracy: attempted ? Math.round((correct / attempted) * 100) : 0,
       wrongQuestions,
+      ...(p.session ? { session: p.session } : {}),
     };
   });
 
@@ -146,6 +151,32 @@ export function computeMetrics(players: MetricsPlayer[]): Metrics {
     students,
     questionStats,
   };
+}
+
+export interface Suggestion {
+  title: string;
+  description: string;
+}
+
+/**
+ * The AI's reply, reduced to what the page shows: at most five suggestions,
+ * each a title and a description of sensible length. The reply is text from
+ * an outside service, so nothing else in it is passed on.
+ */
+export function cleanSuggestions(raw: unknown): Suggestion[] {
+  const list = (raw as { suggestions?: unknown } | null)?.suggestions;
+  if (!Array.isArray(list)) return [];
+  const out: Suggestion[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const { title, description } = item as Record<string, unknown>;
+    if (typeof title !== "string" || typeof description !== "string") continue;
+    const t = title.trim().slice(0, 140);
+    const d = description.trim().slice(0, 800);
+    if (t && d) out.push({ title: t, description: d });
+    if (out.length === 5) break;
+  }
+  return out;
 }
 
 /** What the AI suggestions see: class totals only, no student names or ids. */

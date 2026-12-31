@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeMetrics, type MetricsPlayer } from "../src/lib/metrics";
+import { computeMetrics, type MetricsPlayer, cleanSuggestions } from "../src/lib/metrics";
 import { anonymizeMetrics } from "../src/lib/metrics";
 
 function entry(id: string, correct: boolean, extra: Record<string, unknown> = {}) {
@@ -96,6 +96,17 @@ describe("computeMetrics — totals", () => {
     const [alice, bob] = computeMetrics(players).students;
     expect(alice).toMatchObject({ attempted: 3, correct: 2, accuracy: 67 });
     expect(bob).toMatchObject({ attempted: 0, correct: 0, accuracy: 0 });
+  });
+});
+
+describe("computeMetrics — sessions", () => {
+  it("carries each player's session code through to their row", () => {
+    const m = computeMetrics([
+      { id: "a", name: "Ada", score: 1, session: "ABCDEF" },
+      { id: "b", name: "Bo", score: 2 },
+    ]);
+    expect(m.students[0].session).toBe("ABCDEF");
+    expect("session" in m.students[1]).toBe(false);
   });
 });
 
@@ -207,5 +218,36 @@ describe("anonymizeMetrics", () => {
     expect(text).not.toContain("p1");
     expect(a).toMatchObject({ totalStudents: 1, averageScore: 300 });
     expect(a.mostMissed[0]).toMatchObject({ question: "Q?", percentMissed: 100 });
+  });
+});
+
+describe("cleanSuggestions", () => {
+  it("keeps titles and descriptions and drops everything else", () => {
+    const raw = {
+      suggestions: [
+        { title: " Reteach phishing ", description: "Most of the class missed it.", link: "https://evil.example", html: "<b>x</b>" },
+        { title: "No description" },
+        { title: 7, description: "wrong type" },
+        "just text",
+        null,
+        { title: "", description: "empty title" },
+      ],
+      debug: { prompt: "..." },
+    };
+    expect(cleanSuggestions(raw)).toEqual([{ title: "Reteach phishing", description: "Most of the class missed it." }]);
+  });
+
+  it("returns an empty list for a reply that is not the expected shape", () => {
+    for (const raw of [null, undefined, "text", 5, [], {}, { suggestions: "none" }, { suggestions: { 0: {} } }]) {
+      expect(cleanSuggestions(raw)).toEqual([]);
+    }
+  });
+
+  it("caps how many and how long", () => {
+    const many = { suggestions: Array.from({ length: 12 }, (_, i) => ({ title: `T${i}`, description: "d".repeat(5000) })) };
+    const out = cleanSuggestions(many);
+    expect(out).toHaveLength(5);
+    expect(out[0].description).toHaveLength(800);
+    expect(cleanSuggestions({ suggestions: [{ title: "t".repeat(999), description: "d" }] })[0].title).toHaveLength(140);
   });
 });

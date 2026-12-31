@@ -47,6 +47,8 @@ working.
    ```
 4. Open <http://localhost:3000> (or set `PORT`, e.g. `PORT=3001 npm run dev`).
 
+   The dev server answers on this computer only. It also serves the project's source files, including the answer key, so open it to your network (`HOST=0.0.0.0`) only when you mean to.
+
 ## Environment variables
 
 Copy [.env.example](.env.example) to `.env` and fill in as needed. `.env` is git-ignored — keep it that way.
@@ -56,6 +58,7 @@ Copy [.env.example](.env.example) to `.env` and fill in as needed. `.env` is git
 | `APP_PASSWORD` | The instructor password used to host sessions. **Required** — there is no default, and instructor sign-in is refused until it is set. | _none_ |
 | `GEMINI_API_KEY` | Enables the AI "teaching insights" on the instructor metrics tab. Without it, the rest of the app works normally. | _none_ |
 | `PORT` | Port the server listens on. | `3000` |
+| `HOST` | Network interface the Node server answers on. | `127.0.0.1` in development, `0.0.0.0` in production |
 
 ## How it works
 

@@ -9,6 +9,7 @@ import { addQuestion, updateQuestion, removeQuestion, validateBank } from "../li
 import type { Question } from "../constants";
 import { type LiveLocks, addLock, removeLock, isLocked } from "../lib/live-lock";
 import { createToken, verifyToken } from "./auth";
+import { type RateTable, isOverLimit, recordHit } from "../lib/rate-limit";
 
 interface SigningKey {
   /** SHA-256 of the instructor password the key was made for. */
@@ -19,11 +20,6 @@ interface SigningKey {
 
 function randomHex(bytes: number): string {
   return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-interface RateEntry {
-  count: number;
-  resetAt: number;
 }
 
 export class GlobalDO {
@@ -138,23 +134,20 @@ export class GlobalDO {
         return json({ questions: CYBER_QUESTIONS });
       }
 
+      // Count a request against a limit. With `peek`, only say whether the
+      // limit is already used up (nothing is counted or stored).
       case "rate": {
-        const { key, limit, windowMs } = body;
+        const key = String(body.key ?? "");
+        const limit = Number(body.limit) || 1;
+        const windowMs = Number(body.windowMs) || 60_000;
         const now = Date.now();
-        const map = (await storage.get<Record<string, RateEntry>>("rate")) ?? {};
-        // Prune expired entries so the map can't grow without bound.
-        for (const k of Object.keys(map)) if (now > map[k].resetAt) delete map[k];
-        const e = map[key];
-        let limited = false;
-        if (!e || now > e.resetAt) {
-          map[key] = { count: 1, resetAt: now + windowMs };
-        } else if (e.count >= limit) {
-          limited = true;
-        } else {
-          e.count++;
-        }
-        await storage.put("rate", map);
-        return json({ limited });
+        const table = (await storage.get<RateTable>("rate")) ?? {};
+        if (body.peek) return json({ limited: isOverLimit(table, key, limit, now) });
+        // Expired entries are pruned and the table is capped in size, so it
+        // can always be saved, even under a flood from very many addresses.
+        const result = recordHit(table, key, limit, windowMs, now);
+        await storage.put("rate", result.table);
+        return json({ limited: result.limited });
       }
 
       // Questions on screen in a live game, hidden from the solo answer check.

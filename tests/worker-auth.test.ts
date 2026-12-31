@@ -72,3 +72,43 @@ describe("passwordMatches", () => {
     expect(await passwordMatches("anything", "")).toBe(false);
   });
 });
+
+// Sign-out is recorded against the signature exactly as it was issued, so a
+// token must have exactly one accepted spelling.
+describe("verifyToken: one spelling only", () => {
+  it("rejects the same token with its signature in capitals", async () => {
+    const token = await createToken("secret");
+    const [exp, sig] = token.split(".");
+    expect(await verifyToken("secret", `${exp}.${sig.toUpperCase()}`)).toBe(false);
+    const mixed = sig.replace(/[a-f]/, (c) => c.toUpperCase());
+    if (mixed !== sig) expect(await verifyToken("secret", `${exp}.${mixed}`)).toBe(false);
+  });
+
+  it("rejects extra text before, inside or after the token", async () => {
+    const token = await createToken("secret");
+    const [exp, sig] = token.split(".");
+    for (const odd of [
+      `${token}.zz`,
+      `${token}.`,
+      `${token}zz`,
+      `${token} `,
+      ` ${token}`,
+      `${token}\n`,
+      `0${exp}.${sig}`,
+      `+${exp}.${sig}`,
+      `${exp}.0${sig}`,
+      `${exp}.${sig.slice(0, 62)}`,
+      `${exp}.0x${sig.slice(2)}`,
+      `${Number(exp).toExponential()}.${sig}`,
+    ]) {
+      expect(await verifyToken("secret", odd)).toBe(false);
+    }
+    expect(await verifyToken("secret", token)).toBe(true);
+  });
+
+  it("rejects values that are not text", async () => {
+    for (const odd of [undefined, null, 5, {}, ["1.a"]]) {
+      expect(await verifyToken("secret", odd as unknown as string)).toBe(false);
+    }
+  });
+});
